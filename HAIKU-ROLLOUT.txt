@@ -1,0 +1,12 @@
+Prepared only. No deploy or live configuration changes were made.
+
+Default: existing Haiku 4.5 behavior; the substitution is OFF.
+Activation after Nick's approval: HAIKU_MODEL=anthropic/claude-haiku-5.5
+Rollback in one line: HAIKU_MODEL=anthropic/claude-haiku-4.5
+
+For Haiku 5.5, reasoning.enabled=false. All application prompts, temperature,
+JSON response format, provider restrictions and token limits remain the client's.
+Sonnet 4.6 remains the Romanian primary and language reviewer; PRO is unchanged.
+The switch affects every Haiku 4.5 request (drafts, analysis, rhymes and other
+existing Haiku consumers). The confirmation report covers the requested cases,
+not every screen that can issue a Haiku request.

@@ -97,6 +97,12 @@ const MODEL_REMAP = {
 };
 
 function remapModel(modelId) {
+  // Prepared rollout, OFF by default. One environment setting also rolls back:
+  // HAIKU_MODEL=anthropic/claude-haiku-4.5
+  if (modelId === "anthropic/claude-haiku-4.5"
+      && process.env.HAIKU_MODEL === "anthropic/claude-haiku-5.5") {
+    return "anthropic/claude-haiku-5.5";
+  }
   return MODEL_REMAP[modelId] || modelId;
 }
 
@@ -136,6 +142,13 @@ function prepareGenerationBody(body) {
   // songs came back in 10–13 s and passed the app's strict structure check. Only reasoning
   // changes; routing, prices and token limits stay the client's.
   if (["deepseek/deepseek-v4-flash", "deepseek/deepseek-v4-pro"].includes(prepared.model)) {
+    delete prepared.reasoning_effort;
+    delete prepared.include_reasoning;
+    prepared.reasoning = { enabled: false };
+  }
+  // Matches the confirmation run. Keep the client's prompt, temperature,
+  // JSON format, provider restrictions and token budget exactly as supplied.
+  if (prepared.model === "anthropic/claude-haiku-5.5") {
     delete prepared.reasoning_effort;
     delete prepared.include_reasoning;
     prepared.reasoning = { enabled: false };
