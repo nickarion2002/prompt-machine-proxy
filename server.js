@@ -2,6 +2,7 @@ const express = require("express");
 const { createHmac, randomBytes, randomUUID } = require("node:crypto");
 const { createLyricsHandler, isLyricsGeneration } = require("./lyrics-generation");
 const { createYouTubeMetadata } = require("./youtube-metadata");
+const { createReccoBeatsTempo, trackMatchesReference } = require("./reccobeats-tempo");
 const app = express();
 
 app.use(express.json());
@@ -16,6 +17,7 @@ const YOUTUBE_API_KEY = process.env.YOUTUBE_API_KEY;
 let spotifyAccessToken = null;
 let spotifyTokenExpiresAt = 0;
 const trackFeatureCache = new Map();
+const reccoBeatsTempo = createReccoBeatsTempo();
 
 // ─── App key check ────────────────────────────────────────────────────────────
 // The iOS app sends X-App-Key with every request. Enforcement is opt-in via
@@ -408,6 +410,11 @@ app.post("/api/spotify/genre", async (req, res) => {
 });
 
 app.post("/api/spotify/track-features", async (req, res) => {
+  const startedAt = Date.now();
+  const telemetry = { id: randomUUID(), source: "none", fallbackMs: 0, tempo: null };
+  res.once("finish", () => {
+    console.log(`[track-features] complete id=${telemetry.id} status=${res.statusCode} source=${telemetry.source} tempo=${telemetry.tempo ?? "none"} fallback_ms=${telemetry.fallbackMs} elapsed_ms=${Date.now() - startedAt}`);
+  });
   if (!SPOTIFY_CLIENT_ID || !SPOTIFY_CLIENT_SECRET) {
     return res.status(500).json({ error: "Server misconfiguration: missing Spotify credentials." });
   }
@@ -421,7 +428,7 @@ app.post("/api/spotify/track-features", async (req, res) => {
   const cacheKey = normalize(`${youtubeTitle} ${youtubeChannel}`);
   const cached = trackFeatureCache.get(cacheKey);
   if (cached && Date.now() - cached.savedAt < 24 * 60 * 60 * 1000) {
-    return res.json(cached.value);
+    return res.json(await withReccoBeatsTempo(cached.value, cached.track, youtubeTitle, youtubeChannel, telemetry));
   }
 
   try {
@@ -448,18 +455,42 @@ app.post("/api/spotify/track-features", async (req, res) => {
       if (lastfmGenre && !responseBody.genre) responseBody.genre = lastfmGenre;
     }
 
-    const audioFeatures = await lookupAudioFeatures(track.id, token);
+    const audioFeatures = trackMatchesReference(track, youtubeTitle, youtubeChannel)
+      ? await lookupAudioFeatures(track.id, token).catch(() => null) : null;
     if (audioFeatures) {
       responseBody.audioFeatures = audioFeatures;
     }
 
-    trackFeatureCache.set(cacheKey, { savedAt: Date.now(), value: responseBody });
-    return res.json(responseBody);
+    // Cache Spotify metadata separately so a temporary ReccoBeats failure does
+    // not suppress the fallback for the entire 24-hour metadata cache lifetime.
+    trackFeatureCache.set(cacheKey, { savedAt: Date.now(), value: responseBody, track });
+    return res.json(await withReccoBeatsTempo(responseBody, track, youtubeTitle, youtubeChannel, telemetry));
   } catch (err) {
     console.error("Spotify track-features error:", err);
     return res.status(500).json({ error: "Spotify track feature lookup failed." });
   }
 });
+
+async function withReccoBeatsTempo(responseBody, track, youtubeTitle, youtubeChannel, telemetry) {
+  if (!track?.id) return responseBody;
+  if (!trackMatchesReference(track, youtubeTitle, youtubeChannel)) {
+    const { audioFeatures, ...metadata } = responseBody;
+    return metadata;
+  }
+  if (responseBody.audioFeatures) {
+    telemetry.source = "spotify";
+    telemetry.tempo = responseBody.audioFeatures.tempo ?? null;
+    return responseBody;
+  }
+  const startedAt = Date.now();
+  const tempo = await reccoBeatsTempo.getTempo(track, youtubeTitle, youtubeChannel);
+  telemetry.fallbackMs = Date.now() - startedAt;
+  if (tempo !== null) {
+    telemetry.source = "reccobeats";
+    telemetry.tempo = tempo;
+  }
+  return tempo === null ? responseBody : { ...responseBody, audioFeatures: { tempo } };
+}
 
 async function getSpotifyAccessToken() {
   if (spotifyAccessToken && Date.now() < spotifyTokenExpiresAt) {
