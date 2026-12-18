@@ -251,12 +251,13 @@ function createLedger(pool, { reservationMs, sessionMs, challengeMs, deletionGra
   // themselves. A balance is always its pool plus the unused credits of its packs that are not pooled.
   const PACK_FREE = "credits - used - held - refund_taken";
 
-  /// Where the next credit of the account comes from: the pool first, then the pack bought first that has a free one
-  /// (the same purchase time: the lower transaction id). `use`: it is spent now; otherwise it is set aside. Returns the
-  /// pack's transaction id, `null` for the pool, or undefined when no credit is free. Call with the balance locked.
-  async function takeCredit(client, accountId, environment, use) {
+  /// Sets aside the next credit of the account: from the pool first, then from the pack bought first that has a free one
+  /// (the same purchase time: the lower transaction id). Returns the pack's transaction id, `null` for the pool, or
+  /// undefined when no credit is free. Call with the balance locked. Only a reservation takes a credit from wherever it
+  /// is: once set aside, a credit stays with that pack or the pool (`useHeld`, `giveBackReserved`, `useLate`).
+  async function setAsideCredit(client, accountId, environment) {
     const pooled = await client.query(
-      `UPDATE credit_balances SET ${use ? "pooled = pooled - 1" : "pooled_held = pooled_held + 1"}
+      `UPDATE credit_balances SET pooled_held = pooled_held + 1
        WHERE account_id = $1 AND environment = $2 AND pooled - pooled_held >= 1`, [accountId, environment]);
     if (pooled.rowCount === 1) return null;
     const { rows: [pack] } = await client.query(
@@ -264,7 +265,7 @@ function createLedger(pool, { reservationMs, sessionMs, challengeMs, deletionGra
        WHERE account_id = $1 AND environment = $2 AND NOT pooled AND ${PACK_FREE} >= 1
        ORDER BY purchased_at, transaction_id LIMIT 1 FOR UPDATE`, [accountId, environment]);
     if (!pack) return undefined;
-    await client.query(`UPDATE store_transactions SET ${use ? "used = used + 1" : "held = held + 1"} WHERE environment = $1 AND transaction_id = $2`,
+    await client.query("UPDATE store_transactions SET held = held + 1 WHERE environment = $1 AND transaction_id = $2",
       [environment, pack.transaction_id]);
     return pack.transaction_id;
   }
@@ -299,10 +300,48 @@ function createLedger(pool, { reservationMs, sessionMs, challengeMs, deletionGra
       `UPDATE store_transactions SET held = held - 1, refund_taken = refund_taken + $3, refund_outstanding = refund_outstanding - $3
        WHERE environment = $1 AND transaction_id = $2`, [environment, row.pack_transaction_id, refunded]);
     await client.query("UPDATE credit_balances SET reserved = reserved - 1 WHERE account_id = $1 AND environment = $2", [accountId, environment]);
-    if (refunded) await addLine(client, accountId, environment, "refund", -1, `refund:${environment}:${row.pack_transaction_id}:late:${row.id}`);
+    if (refunded) await addLine(client, accountId, environment, "refund", -1, lateRefundKey(environment, row.pack_transaction_id, row.id));
   }
 
-  /// Notes for a person to look at: a refund of credits whose pack is not known is not applied by itself.
+  /// The ledger line of a credit that a refund took when the reservation of operation `operationId` gave it back.
+  const lateRefundKey = (environment, transactionId, operationId) => `refund:${environment}:${transactionId}:late:${operationId}`;
+
+  /// A reservation that ran out (its phone was offline) is confirmed after all: its song was saved before. Its credit is
+  /// used where it was set aside, and nowhere else: never another pack, and never the pool for a pack's operation.
+  /// 1. A free credit of that pack (or of the pool), as for a confirm in time.
+  /// 2. Else, if that pack's refund took this very credit when the reservation ran out (`lateRefundKey`) and still has
+  ///    it, the refund gives it up, as it would have for a confirm in time: the song had used it. One ledger line gives
+  ///    the credit back and the debit takes it, so the balance does not change, and a later REFUND_REVERSED gives back
+  ///    only what the refund still has.
+  /// 3. Else the song stays, nothing is owed, and a note is left for a person (`late_confirm_without_credit`).
+  /// Returns whether a credit was used. Call with the balance locked.
+  async function useLate(client, accountId, environment, row) {
+    const pack = row.pack_transaction_id;
+    if (pack === null) {
+      const pooled = await client.query(
+        "UPDATE credit_balances SET pooled = pooled - 1 WHERE account_id = $1 AND environment = $2 AND pooled - pooled_held >= 1",
+        [accountId, environment]);
+      if (pooled.rowCount === 1) return true;
+    } else {
+      const free = await client.query(
+        `UPDATE store_transactions SET used = used + 1 WHERE environment = $1 AND transaction_id = $2 AND ${PACK_FREE} >= 1`,
+        [environment, pack]);
+      if (free.rowCount === 1) return true;
+      const { rowCount: tookIt } = await client.query("SELECT 1 FROM ledger_entries WHERE entry_key = $1", [lateRefundKey(environment, pack, row.id)]);
+      const given = tookIt && await client.query(
+        "UPDATE store_transactions SET used = used + 1, refund_taken = refund_taken - 1 WHERE environment = $1 AND transaction_id = $2 AND refund_taken >= 1",
+        [environment, pack]);
+      if (given && given.rowCount === 1) {
+        await addLine(client, accountId, environment, "refund_reversed", 1, `refund_reversed:${environment}:${pack}:used:${row.id}`);
+        return true;
+      }
+    }
+    await noteForReconciliation(client, accountId, environment, pack, "late_confirm_without_credit", 1);
+    return false;
+  }
+
+  /// Notes for a person to look at: a refund of credits whose pack is not known is not applied by itself, and a song
+  /// confirmed late whose own pack has no credit left for it is not paid by another.
   const noteForReconciliation = (client, accountId, environment, transactionId, reason, credits) => client.query(
     `INSERT INTO credit_reconciliations (account_id, environment, transaction_id, reason, credits) VALUES ($1, $2, $3, $4, $5)`,
     [accountId, environment, transactionId, reason, credits]);
@@ -365,7 +404,7 @@ function createLedger(pool, { reservationMs, sessionMs, challengeMs, deletionGra
             "UPDATE credit_balances SET reserved = reserved + 1 WHERE account_id = $1 AND environment = $2 AND balance - reserved >= 1",
             [accountId, environment]);
           if (taken.rowCount !== 1) await refuse("insufficient_credits");
-          pack = await takeCredit(client, accountId, environment, false);
+          pack = await setAsideCredit(client, accountId, environment);
           // A free credit in the balance always belongs to the pool or to a pack; without one, nothing is set aside.
           if (pack === undefined) throw new Error("A free credit belongs to no pack.");
         }
@@ -383,11 +422,15 @@ function createLedger(pool, { reservationMs, sessionMs, challengeMs, deletionGra
   }
 
   /// The result is saved on the phone: the right is used, once. Also when the reservation had run out meanwhile (a phone
-  /// that was offline): then one available credit is used, and with none left the song stays and nothing is owed. A free
-  /// song counts for the day it was begun; if another one took that day meanwhile, it stays too, and takes no credit.
+  /// that was offline): then its credit is used where it was set aside (`useLate`), and with none there the song stays,
+  /// nothing is owed and a note is left; another pack never pays for it. A free song counts for the day it was begun; if
+  /// another one took that day meanwhile, it stays too, and takes no credit. A right the phone gave back (`release`),
+  /// also before it was asked for, is final: a confirm afterwards uses nothing and answers what it is, as a repeated
+  /// release does, so that the phone stops sending it.
   const confirm = (accountId, operationId) => transaction(pool, async client => {
     const row = await lockOperation(client, accountId, operationId);
     if (row.state === "confirmed") return answer(client, row);
+    if (row.state === "released" && !row.expired) return answer(client, row);
     const { environment } = row;
     if (row.source === "free") {
       const { rows: [free] } = await client.query(
@@ -397,18 +440,17 @@ function createLedger(pool, { reservationMs, sessionMs, challengeMs, deletionGra
          WHERE id = $1 RETURNING *`, [operationId, at()]);
       return answer(client, free);
     }
-    // The credit set aside, or, for a reservation that ran out, a free one now, from the pack it is taken from.
-    let pack = row.pack_transaction_id;
+    // The credit set aside, or, for a reservation that ran out, one of the same pack or pool. The operation keeps its
+    // pack, debited or not.
+    let debited = true;
     if (row.state === "reserved") {
       await useHeld(client, accountId, environment, row);
     } else {
-      pack = await takeCredit(client, accountId, environment, true);
+      debited = await useLate(client, accountId, environment, row);
     }
-    const debited = pack !== undefined;
     if (debited) await addLine(client, accountId, environment, "debit", -1, `debit:${operationId}`);
     const { rows: [confirmed] } = await client.query(
-      "UPDATE operations SET state = 'confirmed', debited = $2, settled_at = $3, pack_transaction_id = $4 WHERE id = $1 RETURNING *",
-      [operationId, debited, at(), debited ? pack : null]);
+      "UPDATE operations SET state = 'confirmed', debited = $2, settled_at = $3 WHERE id = $1 RETURNING *", [operationId, debited, at()]);
     return answer(client, confirmed);
   });
 
@@ -426,8 +468,9 @@ function createLedger(pool, { reservationMs, sessionMs, challengeMs, deletionGra
     const row = await lockOperation(client, accountId, operationId);
     if (row.state === "confirmed") throw new CreditsError(409, "already_confirmed", await answer(client, row));
     if (row.state === "released") {
-      // It had run out; now the phone says that nothing came of it.
-      await client.query("UPDATE operations SET expired = false WHERE id = $1 AND expired AND free_day IS NOT NULL", [operationId]);
+      // It had run out; now the phone says that nothing came of it. That is final: a confirm afterwards uses nothing,
+      // and a free song gives its day back.
+      await client.query("UPDATE operations SET expired = false WHERE id = $1 AND expired", [operationId]);
       return answer(client, row);
     }
     const { rows: [released] } = await client.query(

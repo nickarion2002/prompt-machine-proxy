@@ -56,8 +56,19 @@ No secret is in this repository. The server starts only with a complete configur
 - **A generation** is set aside (`POST /v1/operations`), then confirmed or released. Each of these can be repeated with
   the same id and changes the balance once. One song takes one credit; a second one only when the app says a new
   version was asked for.
-- **A late confirmation** (the reservation had expired) uses a credit if one is left, otherwise the song is the person's
-  and nothing goes below zero.
+- **A late confirmation** (the reservation had expired while the phone was offline; its song was saved before) uses its
+  credit where it was set aside, never anywhere else (migration 4):
+  - a free credit of its own pack, or of the pool for a credit set aside from the pool, as a confirmation in time would;
+  - else, if that pack's refund took this very credit when the reservation ran out and still has it, the refund gives it
+    up to its song, as it would have for a confirmation in time. The balance does not change (one `refund_reversed`
+    line of +1 and the debit of −1), and a later `REFUND_REVERSED` gives back only what the refund still has;
+  - else the song is the person's, nothing is owed, nothing goes below zero, no other pack and no pool pays for it, and a
+    note `late_confirm_without_credit` is left for a person (see Reconciliation).
+
+  The operation keeps the pack it was set aside from, debited or not.
+- **A release is final.** A right given back by the phone, also one that had run out or was given back before it was
+  asked for, is never confirmed afterwards: a confirm then changes nothing and answers `200` with the operation as it is
+  (`released`, not debited), the same answer as a repeated release, so the phone removes it and stops sending it.
 - **A purchase** is credited to the account whose `appAccountToken` is inside the transaction Apple signed, once per store
   environment, whoever sends it and however often.
 - **A release** may arrive before the reservation it gives up (a cancel while the request is on its way). With the song's
@@ -111,12 +122,14 @@ After the migration:
 
 - `refund_of_pooled_pack`: a refund of a pooled purchase takes nothing by itself, so a balance is never cut on an origin
   that was not recorded;
-- `refund_reversed_of_pooled_pack`: its reversal gives back what an earlier refund of that purchase had taken.
+- `refund_reversed_of_pooled_pack`: its reversal gives back what an earlier refund of that purchase had taken;
+- `late_confirm_without_credit`: a song confirmed after its reservation ran out, whose own pack (or the pool) had no
+  credit left for it. Nothing was debited and no other pack paid; a person decides whether anything is owed.
 
 A person decides each note with the ledger and Apple's transaction history, then sets `resolved_at` and `note`. A change
 of balance is never made by editing a table: it needs its own reviewed procedure, not part of this version.
-`npm run credits:migrate -- --check` prints how many notes are open; on 18 Dec 2026 the hosted database had no rows at
-all, so none are expected.
+`npm run credits:migrate -- --check` prints how many notes are open. The hosted database had no rows on the morning of
+18 Dec 2026, but credits have been on there since 12:06 that day: count before migrating (Order, step 1).
 
 ## Backup, restore, rollback
 
@@ -131,8 +144,9 @@ backup, purchases made since then come back when the store sends them again (the
 Apple resends a notification for a few days). The rest are in Apple's transaction history and must be reconciled by hand.
 
 - Turn it off without losing anything: remove `CREDITS_ENABLED`. The app then says that the balance cannot be checked,
-  starts nothing paid, and free use and PRO go on. Turning it on again restores every balance.
-- Go back to the version before: deploy it. It ignores the tables.
+  starts nothing paid, and free use and PRO go on. Turning it on again restores every balance. Apple's notifications of
+  that time are not delivered: reconcile them as in Order, step 6.
+- Go back to the version before: deploy it. It ignores the tables, but after migration 4 only with credits off (below).
 
 A migration is undone with the code of the version that added it: its undo file is only there. The version before does
 not have it, and from there `--rollback` stops with nothing changed.
@@ -155,15 +169,61 @@ not have it, and from there `--rollback` stops with nothing changed.
 
 ## Order for publishing migration 4
 
-Credits stay off (`CREDITS_ENABLED=false`) until Nick approves turning them on.
+State on 18 Dec 2026 (Chicago time): since 12:06 Render runs the version before, `7528d3a`, **with
+`CREDITS_ENABLED=true`**; at 12:09 App Store Connect confirmed V2 notification addresses for production and sandbox
+(`/v1/app-store/notifications`). That is configuration only: no real Apple event has been seen arrive. The database can
+therefore have rows: never assume it is empty. Every step below needs Nick's approval; none of it has been run.
 
-1. Back up the hosted database (`pg_dump`, as above) and keep the copy outside Render.
-2. With credits off, the version running now does not open the database. As the database owner: `npm run credits:migrate` (applies only `004_credits_by_pack.sql`), then
-   `credits/roles/004_pm_credits_app.sql`, then `npm run credits:migrate -- --check`: 0 different.
-3. Deploy this version. It must not run before migration 4: its queries name the new columns.
-4. Check the public routes and the logs as for the previous deployment. Credits stay off.
+**Render deploys GitHub `main` by itself.** This version must not reach `main` before step 5: with credits on and
+without migration 4 its queries fail, and once migration 4 is there the version before must not run with credits on.
+Keep it on its own branch until step 5, or turn auto-deploy off for the whole procedure and deploy one named commit.
 
-Going back before credits are on: undo as above. Turning credits off never needs a migration to be undone.
+1. **What is there now, and a current backup.** Read the revision Render runs, `CREDITS_ENABLED`, the number of
+   instances and whether a deploy is in progress. As the database owner: `SELECT version FROM schema_migrations`
+   (1–3, not 4); the rows of `accounts`, `credit_balances`, `store_transactions`, `operations` (and how many are
+   `reserved`), `ledger_entries` and `store_notifications`; and the purchases with `refund_credits > 0` or
+   `refund_outstanding > 0`, each of which becomes a note in step 4. From a copy of the version running (`7528d3a`):
+   `npm run credits:migrate -- --check`, 0 different. Then `pg_dump --format=custom`, kept outside Render.
+2. **Pause credits and stop every writer.** Set `CREDITS_ENABLED=false` (Render restarts the service). Wait until that
+   deploy is live and no instance of the earlier one is left; `/v1/credits` must answer 404. As the owner, until it is
+   so: `SELECT count(*) FROM pg_stat_activity WHERE usename = 'pm_credits_app'` gives 0, with no transaction open.
+   Write down the time the pause began. During the pause:
+   - the published apps (1.7, and 1.8 with its approvals off) do not use `/v1`; `/api/generate` and the rest go on;
+   - a build with account credits on (only test builds today) is told that the balance cannot be checked and starts
+     nothing paid; its purchases stay unfinished on the phone and are sent again later; its reservations run out, and
+     a song saved meanwhile is confirmed later by the late-confirmation rule;
+   - `/v1/app-store/notifications` answers 404, so for Apple each notification of the window is not delivered. Apple
+     documents retries in production (after about 1, 12, 24, 48 and 72 hours); in sandbox, do not count on one.
+3. **Final backup.** A second `pg_dump` once step 2 shows that nothing writes, with the counts of step 1 taken again.
+   This is the copy to go back to.
+4. **Migration 4, from a fresh copy of this version** (never another person's working copy), as the owner, with
+   credits still off and the service's other variables set as for `--check`: `npm run credits:migrate` (it applies only
+   `004_credits_by_pack.sql`, in one transaction), then `credits/roles/004_pm_credits_app.sql`, then
+   `npm run credits:migrate -- --check`. Expected: 0 different, and as many open notes as step 3 counted purchases with
+   `refund_credits > 0` plus purchases with `refund_outstanding > 0`.
+   **Stop here** if the migration fails (one transaction: nothing changed), if `--check` reports a difference, or if
+   the notes are not the ones expected. Credits stay off and nothing is deployed. Then either look into it on the
+   database as it is, or go back: export and close the notes the migration wrote and run `--rollback 4` from the same
+   copy, or restore the backup of step 3.
+5. **Deploy this version, credits still off.** Only now does it reach `main` (or deploy its commit by hand). Check that
+   Render runs that commit, the public routes and the logs, as for the previous deployment.
+6. **Turn credits on again**: `CREDITS_ENABLED=true`. Check: no `[credits] not started` and no database error in the
+   logs; `/v1/credits` without a session answers 401 (not 404 or 503); `/v1/app-store/notifications` refuses a
+   payload Apple did not sign with 400 or 422 (not 404 or 503); `npm run credits:migrate -- --check` gives 0 different. Write down the time.
+   Then reconcile the window between the two times: ask the App Store Server API for its notification history
+   (production and sandbox) and post each signed notification found to `/v1/app-store/notifications`. Each is checked
+   by its signature, and one already recorded changes nothing. That needs Apple's API key, which is not in this
+   repository.
+
+**Going back, after step 4:**
+
+- A stop, a restart or a suspension of the service, or credits off for a while, never needs migration 4 undone. The
+  schema stays; turning credits on again restores every balance.
+- If this version misbehaves after step 5 or 6: first `CREDITS_ENABLED=false`, then deploy the version before
+  (`7528d3a`) **with credits off**: it does not open the database. Never turn credits on with the version before over
+  the schema of migration 4.
+- Only if the version before must run with credits on again: undo migration 4 as described above (notes exported and
+  closed, `--rollback 4` from a copy of this version, with credits off), then deploy the version before, then credits on.
 
 ## Before launch
 

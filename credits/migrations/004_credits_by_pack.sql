@@ -19,7 +19,8 @@ ALTER TABLE credit_balances
   ADD COLUMN pooled      integer NOT NULL DEFAULT 0 CHECK (pooled >= 0),
   ADD COLUMN pooled_held integer NOT NULL DEFAULT 0 CHECK (pooled_held >= 0);
 
--- The pack a credit operation takes its credit from; none for the pool and for the free song.
+-- The pack a credit operation takes its credit from, written once when it is set aside and kept, also when it is
+-- confirmed late or not debited; none for the pool and for the free song.
 ALTER TABLE operations
   ADD COLUMN pack_transaction_id text,
   ADD CONSTRAINT operations_pack FOREIGN KEY (environment, pack_transaction_id)
@@ -28,13 +29,15 @@ ALTER TABLE operations
 CREATE INDEX operations_pack_open ON operations (environment, pack_transaction_id) WHERE state = 'reserved';
 
 -- What a person must look at. Rows are only added; `resolved_at` is set by hand, with what was decided in `note`.
+-- `late_confirm_without_credit`: a song confirmed after its reservation ran out, whose own pack (or pool) had no credit
+-- left for it; no other pack paid for it.
 CREATE TABLE credit_reconciliations (
   id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   account_id     uuid NOT NULL REFERENCES accounts (id),
   environment    text NOT NULL CHECK (environment IN ('production', 'sandbox', 'simulation')),
   transaction_id text,
   reason         text NOT NULL CHECK (reason IN ('refund_before_004', 'refund_waiting_at_004',
-                   'refund_of_pooled_pack', 'refund_reversed_of_pooled_pack')),
+                   'refund_of_pooled_pack', 'refund_reversed_of_pooled_pack', 'late_confirm_without_credit')),
   credits        integer NOT NULL CHECK (credits >= 0),
   created_at     timestamptz NOT NULL DEFAULT now(),
   resolved_at    timestamptz,

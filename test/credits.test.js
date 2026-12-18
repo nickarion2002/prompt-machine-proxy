@@ -334,7 +334,7 @@ describe("account credits", { skip: hasPostgres ? false : "PostgreSQL 17 is not 
     assert.equal((await credits(one, other)).available, 3);
   });
 
-  test("an abandoned reservation comes back; a late confirm uses one credit, or none when they are gone", async () => {
+  test("an abandoned reservation comes back; confirmed late it uses a credit of its own pack, never another one", async () => {
     const me = await account(one, "late");
     await buy(one, me, THREE).sent;
     const late = randomUUID(), gone = randomUUID();
@@ -347,12 +347,15 @@ describe("account credits", { skip: hasPostgres ? false : "PostgreSQL 17 is not 
       assert.equal(confirmed.body.operation.debited, true);
       assert.equal(confirmed.body.credits.available, 2);
       await use(one, me); await use(one, me);
-      // Its song is saved on the phone; with nothing left it stays, and the balance does not go below zero.
+      // Its song is saved on the phone. Its own pack is used up, and a pack bought since does not pay for it: the song
+      // stays, nothing is owed, the balance does not go below zero, and a person is told.
+      assert.equal((await buy(one, me, FIVE).sent).body.credits.available, 5);
       const unpaid = await finish(one, me, gone, "confirm");
-      assert.deepEqual([unpaid.status, unpaid.body.operation.state, unpaid.body.operation.debited, unpaid.body.credits.balance], [200, "confirmed", false, 0]);
-      assert.equal((await finish(one, me, gone, "confirm")).body.credits.balance, 0);
-      // A later purchase is not asked to pay for it.
-      assert.equal((await buy(one, me, THREE).sent).body.credits.available, 3);
+      assert.deepEqual([unpaid.status, unpaid.body.operation.state, unpaid.body.operation.debited, unpaid.body.credits.balance], [200, "confirmed", false, 5]);
+      assert.equal((await finish(one, me, gone, "confirm")).body.credits.balance, 5);
+      assert.deepEqual((await packs(me)).map(p => p.used), [3, 0]);
+      const { rows: notes } = await admin.query("SELECT reason, credits FROM credit_reconciliations WHERE account_id = $1", [me.accountId]);
+      assert.deepEqual(notes, [{ reason: "late_confirm_without_credit", credits: 1 }]);
     } finally { clock = 0; }
   });
 
@@ -514,6 +517,119 @@ describe("account credits", { skip: hasPostgres ? false : "PostgreSQL 17 is not 
     assert.equal(refunded.used + refunded.refund_taken, 5);
     assert.deepEqual([refunded.held, later.refund_taken], [0, 0]);
     assert.equal((await credits(one, me)).balance, 3 - later.used);
+  });
+
+  test("a song confirmed after its reservation ran out keeps its pack: the same end as in time, and the later pack keeps its 5", async () => {
+    // Pack A of 3, one credit set aside for a song, then pack B of 5, then A refunded whole while the song runs: the
+    // refund takes A's 2 free credits and waits for the third.
+    const start = async name => {
+      const me = await account(one, name);
+      const three = await bought(one, me, THREE, { purchaseDate: now() - 60_000 });
+      const id = randomUUID();
+      assert.equal((await reserve(one, me, id)).status, 200);
+      await bought(one, me, FIVE);
+      await notify(one, { type: "REFUND", transaction: { ...three, revocationDate: now() }, signedDate: now() + 1000 });
+      assert.deepEqual(await money(one, me), { environment: "simulation", balance: 6, reserved: 1, available: 5 }, name);
+      return { me, three, id };
+    };
+    const state = async me => (await packs(me)).map(p => [p.used, p.held, p.refund_taken]);
+    const reversed = (three, signedDate) => notify(two, { type: "REFUND_REVERSED", transaction: three, signedDate });
+
+    // In time: the song uses A's credit, the refund keeps 2; reversed, they come back. A has 2 free, B 5: balance 7.
+    const inTime = await start("late-origin-in-time");
+    await finish(one, inTime.me, inTime.id, "confirm");
+    assert.deepEqual(await state(inTime.me), [[1, 0, 2], [0, 0, 0]]);
+    assert.equal((await credits(one, inTime.me)).balance, 5);
+    await reversed(inTime.three, now() + 2000);
+    assert.equal((await credits(one, inTime.me)).balance, 7);
+    assert.deepEqual(await state(inTime.me), [[1, 0, 0], [0, 0, 0]]);
+
+    const late = await start("late-origin-late"), first = await start("late-origin-reversed-first");
+    clock = 31 * 60_000;
+    try {
+      // The reservation ran out: the refund took A's third credit. B keeps its 5.
+      assert.deepEqual(await money(one, late.me), { environment: "simulation", balance: 5, reserved: 0, available: 5 });
+      assert.deepEqual(await state(late.me), [[0, 0, 3], [0, 0, 0]]);
+      // Confirmed late, from both phones, again and again: the refund gives that credit to its song, as in time, once.
+      for (let i = 0; i < 4; i += 1) {
+        const confirmed = await finish(i % 2 ? two : one, late.me, late.id, "confirm");
+        assert.deepEqual([confirmed.status, confirmed.body.operation.state, confirmed.body.operation.debited, confirmed.body.credits.balance],
+          [200, "confirmed", true, 5]);
+      }
+      assert.deepEqual(await state(late.me), [[1, 0, 2], [0, 0, 0]]);
+      assert.equal((await admin.query("SELECT pack_transaction_id FROM operations WHERE id = $1", [late.id])).rows[0].pack_transaction_id,
+        late.three.transactionId, "it keeps its pack");
+      // Then reversed, twice: the same as in time.
+      await reversed(late.three, now() + 2000);
+      await reversed(late.three, now() + 3000);
+      assert.equal((await credits(one, late.me)).balance, 7);
+      assert.deepEqual(await state(late.me), [[1, 0, 0], [0, 0, 0]]);
+
+      // Reversed before the late confirm: A has its 3 again, and the song uses one of them. The same end.
+      await reversed(first.three, now() + 2000);
+      assert.equal((await credits(one, first.me)).balance, 8);
+      assert.equal((await finish(two, first.me, first.id, "confirm")).body.credits.balance, 7);
+      assert.deepEqual(await state(first.me), [[1, 0, 0], [0, 0, 0]]);
+      const { rows } = await admin.query("SELECT count(*)::int AS n FROM credit_reconciliations WHERE account_id = ANY($1)",
+        [[inTime.me.accountId, late.me.accountId, first.me.accountId]]);
+      assert.equal(rows[0].n, 0, "nothing for a person to look at");
+    } finally { clock = 0; }
+  });
+
+  test("a partial refund and a late confirm: the song keeps the credit it used, the refund the rest, also when it comes again", async () => {
+    const me = await account(one, "late-partial");
+    const three = await bought(one, me, THREE);
+    await use(one, me);
+    const id = randomUUID();
+    await reserve(one, me, id);
+    // 2 of the 3 refunded: the free one is taken, the one set aside is waited for.
+    const refund = { ...three, revocationDate: now(), revocationPercentage: 66_667 };
+    await notify(one, { type: "REFUND", transaction: refund, signedDate: now() + 1000 });
+    assert.deepEqual(await money(one, me), { environment: "simulation", balance: 1, reserved: 1, available: 0 });
+    const state = async () => (await packs(me)).map(p => [p.used, p.held, p.refund_taken]);
+    clock = 31 * 60_000;
+    try {
+      assert.equal((await credits(one, me)).balance, 0);
+      assert.deepEqual(await state(), [[1, 0, 2]]);
+      const confirmed = await finish(two, me, id, "confirm");
+      assert.deepEqual([confirmed.body.operation.debited, confirmed.body.credits.balance], [true, 0]);
+      assert.deepEqual(await state(), [[2, 0, 1]], "as if confirmed in time");
+      // The same refund again changes nothing; its reversal gives back the 1 it still has.
+      await notify(two, { type: "REFUND", transaction: refund, signedDate: now() + 2000 });
+      assert.deepEqual([(await credits(one, me)).balance, await state()], [0, [[2, 0, 1]]]);
+      await notify(one, { type: "REFUND_REVERSED", transaction: three, signedDate: now() + 3000 });
+      assert.deepEqual([(await credits(one, me)).balance, await state()], [1, [[2, 0, 0]]]);
+    } finally { clock = 0; }
+  });
+
+  test("a right given back is final: a confirm afterwards uses nothing and is answered, so the phone stops sending it", async () => {
+    const me = await account(one, "released-final");
+    await bought(one, me, FIVE);
+    const release = (id, projectId) => call(two, "POST", `/operations/${id}/release`, { session: me, body: { projectId, environment: "simulation" } });
+    // Given back after it was set aside.
+    const given = randomUUID();
+    await reserve(one, me, given);
+    await finish(one, me, given, "release");
+    // Given back before it was asked for.
+    const early = randomUUID(), project = randomUUID();
+    await release(early, project);
+    assert.equal((await reserve(one, me, early, project)).body.operation.state, "released");
+    // Ran out, then given back.
+    const ranOut = randomUUID();
+    await reserve(one, me, ranOut);
+    clock = 31 * 60_000;
+    try {
+      await finish(one, me, ranOut, "release");
+      for (const id of [given, early, ranOut]) {
+        for (const server of [one, two]) {
+          const confirmed = await finish(server, me, id, "confirm");
+          assert.deepEqual([confirmed.status, confirmed.body.operation.state, confirmed.body.operation.debited], [200, "released", false]);
+        }
+      }
+      assert.deepEqual(await money(one, me), { environment: "simulation", balance: 5, reserved: 0, available: 5 });
+      assert.deepEqual((await packs(me)).map(p => [p.used, p.held]), [[0, 0]]);
+      assert.equal((await admin.query("SELECT count(*)::int AS n FROM credit_reconciliations WHERE account_id = $1", [me.accountId])).rows[0].n, 0);
+    } finally { clock = 0; }
   });
 
   test("credits from before migration 4 are a pool: spent first, and a refund of their pack takes nothing by itself and is noted", async () => {
