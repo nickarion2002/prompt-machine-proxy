@@ -79,6 +79,24 @@ app.use(["/api/generate", "/api/spotify/genre", "/api/spotify/track-features"], 
 const youtube = createYouTubeMetadata({ apiKey: YOUTUBE_API_KEY, clientIp });
 app.get("/api/youtube/:videoId", youtube.rateLimit, checkAppKey, youtube.handleMetadata);
 
+/// A request for lyrics, whatever else the body is.
+const isLyrics = body => Array.isArray(body?.messages) && isLyricsGeneration(body);
+/// The same generation as `/api/generate`, for a song whose right the server checks first.
+const mountGeneration = (target, gate) => target.post("/v1/generate", rateLimit, checkAppKey, gate, generate);
+
+// Account credits, off unless CREDITS_ENABLED=true (credits/README.md): without it nothing of them is loaded and these
+// paths answer 404 as before. A wrong setting turns off only them, never generation for the apps already published.
+if (process.env.CREDITS_ENABLED === "true") {
+  try {
+    const credits = require("./credits").createCreditsFromEnvironment({ clientIp, isLyrics });
+    mountGeneration(app, credits.generationGate);
+    app.use("/v1", credits.router);
+  } catch (error) {
+    console.error(`[credits] not started: ${error.message}`);
+    app.use("/v1", (req, res) => res.status(503).json({ error: "credits_unavailable" }));
+  }
+}
+
 // ─── Model ID remapping ───────────────────────────────────────────────────────
 // OpenRouter periodically deprecates model IDs. We remap old IDs to current
 // valid ones so the iOS app keeps working without forcing every user to update.
@@ -195,6 +213,7 @@ function blockImmediateRetry(key) {
 
 function sendGenerationJSON(res, status, body) {
   if (res.destroyed || res.writableEnded) return;
+  if (status === 200) res.locals.generated = true;
   // After heartbeat bytes, HTTP status is already 200. Include an explicit
   // error/code in failures; never fabricate choices or return partial lyrics.
   // JSONDecoder/response.json accept leading JSON whitespace without changes.
@@ -270,7 +289,7 @@ app.get("/", (req, res) => {
 // Proxy endpoint - iOS app calls this instead of OpenRouter directly
 const handleLyrics = createLyricsHandler({ apiKey: OPENROUTER_API_KEY,
   prepareBody: prepareGenerationBody, blockRetry: blockImmediateRetry, sendJSON: sendGenerationJSON });
-app.post("/api/generate", async (req, res) => {
+async function generate(req, res) {
   if (!OPENROUTER_API_KEY) {
     return res.status(500).json({ error: "Server misconfiguration: missing API key." });
   }
@@ -375,7 +394,10 @@ app.post("/api/generate", async (req, res) => {
     clearInterval(heartbeat);
     res.off("close", onDisconnect);
   }
-});
+}
+// The published apps' route, as it always was: the app's key and the limit for each address, no account.
+// `/v1/generate` is the same work behind a check of the right to it (credits/generation.js).
+app.post("/api/generate", generate);
 
 app.post("/api/spotify/genre", async (req, res) => {
   if (!SPOTIFY_CLIENT_ID || !SPOTIFY_CLIENT_SECRET) {
@@ -831,4 +853,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { app, prepareGenerationBody, GENERATION_TIMEOUT_MS, GENERATION_HEARTBEAT_MS };
+module.exports = { app, isLyrics, mountGeneration, prepareGenerationBody, GENERATION_TIMEOUT_MS, GENERATION_HEARTBEAT_MS };

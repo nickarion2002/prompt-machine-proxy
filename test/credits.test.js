@@ -1,0 +1,515 @@
+const { test, before, after, describe } = require("node:test");
+const assert = require("node:assert/strict");
+const { generateKeyPairSync, randomUUID } = require("node:crypto");
+const express = require("express");
+const { createCredits } = require("../credits");
+const { createPool, migrate, rollback } = require("../credits/database");
+const { auditBalances } = require("../credits/ledger");
+const { sha256Hex } = require("../credits/jws");
+const { PACKS } = require("../credits/config");
+const { startDatabase, hasPostgres } = require("../credits-simulation/database");
+const { createSimulation, makeChain } = require("../credits-simulation/providers");
+
+const THREE = "com.promptmaschine.generations.3", FIVE = "com.promptmaschine.generations.5", TEN = "com.promptmaschine.generations.10";
+
+describe("account credits", { skip: hasPostgres ? false : "PostgreSQL 17 is not installed", concurrency: false }, () => {
+  let database, simulation, admin, clock = 0;
+  const servers = [], logs = [];
+  const now = () => Date.now() + clock;
+
+  /// One proxy instance over the shared database; two of them stand for two deployed instances.
+  async function startServer(options = {}) {
+    const credits = createCredits({
+      config: { database: { connectionString: database.url }, environments: ["simulation"], packs: PACKS,
+        reservationMs: 30 * 60_000, sessionMs: 86_400_000, challengeMs: 600_000, ...options },
+      providers: simulation.providers, appStore: simulation.appStore(), clientIp: req => req.get("X-Test-Caller") || randomUUID(),
+      log: line => logs.push(line), now });
+    const app = express();
+    app.use(express.json());
+    app.use("/v1", credits.router);
+    const http = await new Promise(resolve => { const s = app.listen(0, "127.0.0.1", () => resolve(s)); });
+    const server = { credits, url: `http://127.0.0.1:${http.address().port}/v1`,
+      async stop() { await new Promise(resolve => { http.close(resolve); http.closeAllConnections(); }); await credits.close(); } };
+    servers.push(server);
+    return server;
+  }
+
+  async function call(server, method, path, { session, body, headers } = {}) {
+    const response = await fetch(server.url + path, { method,
+      headers: { "Content-Type": "application/json", Connection: "close", ...(session && { Authorization: `Bearer ${session.sessionToken || session}` }), ...headers },
+      body: body && JSON.stringify(body) });
+    return { status: response.status, body: await response.json().catch(() => undefined) };
+  }
+
+  /// Signs a person in, as one phone does: a challenge, the provider's token for it, then our session.
+  async function signIn(server, subject, { provider = "apple", token = {} } = {}) {
+    const { body: { nonce } } = await call(server, "POST", "/auth/challenge");
+    const identityToken = simulation.identityToken({ provider, subject, nonceHash: sha256Hex(nonce), ...token });
+    return call(server, "POST", "/auth/session", { body: { provider, identityToken, nonce } });
+  }
+  const account = async (server, subject, options) => {
+    const answer = await signIn(server, subject, options);
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    return answer.body;
+  };
+
+  const credits = async (server, session) => (await call(server, "GET", "/credits?environment=simulation", { session })).body;
+  /// The bought credits alone, without the free song of the day that the same answer carries.
+  const money = async (server, session) => { const { free, ...rest } = await credits(server, session); return rest; };
+  const buy = (server, session, productId, more = {}) => {
+    const purchase = simulation.purchase({ productId, appAccountToken: session.appAccountToken, purchaseDate: now(), ...more });
+    return { purchase, sent: call(server, "POST", "/purchases", { session, body: { signedTransaction: simulation.signStoreData(purchase) } }) };
+  };
+  const reserve = (server, session, operationId = randomUUID(), projectId = randomUUID(), more = {}) =>
+    call(server, "POST", "/operations", { session, body: { operationId, projectId, environment: "simulation", ...more } });
+  const finish = (server, session, operationId, how) => call(server, "POST", `/operations/${operationId}/${how}`, { session });
+  const notify = (server, options) => call(server, "POST", "/app-store/notifications", { body: { signedPayload: simulation.notification({ signedDate: now(), ...options }) } });
+  /// Reserve and confirm one project.
+  async function use(server, session) {
+    const id = randomUUID();
+    assert.equal((await reserve(server, session, id)).status, 200);
+    assert.equal((await finish(server, session, id, "confirm")).body.operation.state, "confirmed");
+    return id;
+  }
+
+  let one, two;
+  before(async () => {
+    database = await startDatabase();
+    simulation = createSimulation({ now });
+    admin = createPool({ connectionString: database.url });
+    await migrate(admin);
+    one = await startServer();
+    two = await startServer();
+  });
+  after(async () => {
+    const audit = await auditBalances(admin);
+    for (const server of servers) await server.stop().catch(() => {});
+    await admin.end();
+    database.stop();
+    // Every balance left by every test equals the sum of its ledger lines.
+    assert.equal(audit.wrong, 0);
+    assert.ok(audit.checked > 5);
+  });
+
+  // MARK: Identity
+
+  test("an account is the provider's verified stable id, the same on two phones", async () => {
+    const a = await account(one, "person-1"), b = await account(two, "person-1");
+    assert.equal(a.accountId, b.accountId);
+    assert.equal(a.appAccountToken, b.appAccountToken);
+    assert.notEqual(a.sessionToken, b.sessionToken);
+    assert.notEqual((await account(one, "person-1b")).accountId, a.accountId);
+    // Google's id for someone is another identity, also when it is the same text.
+    assert.notEqual((await account(one, "person-1", { provider: "google" })).accountId, a.accountId);
+    const { rows } = await admin.query("SELECT * FROM accounts a JOIN account_identities i ON i.account_id = a.id WHERE a.id = $1", [a.accountId]);
+    assert.ok(!JSON.stringify(rows).includes("@"), "no e-mail is stored");
+  });
+
+  test("twenty first sign-ins at once make one account", async () => {
+    const sessions = await Promise.all(Array.from({ length: 20 }, (_, i) => account(i % 2 ? one : two, "first-time")));
+    assert.equal(new Set(sessions.map(s => s.accountId)).size, 1);
+  });
+
+  test("a token that is forged, expired, for another app or replayed signs nobody in", async () => {
+    const stranger = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey;
+    const seconds = Math.floor(Date.now() / 1000);
+    const bad = {
+      "another key": { key: stranger },
+      "unknown key id": { header: { kid: "other" } },
+      "alg none": { header: { alg: "none" } },
+      "alg HS256": { header: { alg: "HS256" } },
+      expired: { claims: { exp: seconds - 120 } },
+      "no expiry": { claims: { exp: undefined } },
+      "issued in the future": { claims: { iat: seconds + 3600 } },
+      "another issuer": { claims: { iss: "https://accounts.google.com" } },
+      "another app": { claims: { aud: "com.other.app" } },
+      "several apps": { claims: { aud: ["com.Traian.PromptMaschine.Prompt-Maschine"] } },
+      "no subject": { claims: { sub: undefined } },
+      "another nonce": { nonceHash: sha256Hex("other") },
+      "no nonce": { nonceHash: undefined },
+    };
+    for (const [name, token] of Object.entries(bad)) {
+      const answer = await signIn(one, "victim", { token });
+      assert.equal(answer.status, 401, name);
+      assert.equal(answer.body.sessionToken, undefined, name);
+    }
+    // A good token and nonce work once.
+    const { body: { nonce } } = await call(one, "POST", "/auth/challenge");
+    const body = { provider: "apple", nonce, identityToken: simulation.identityToken({ subject: "replay", nonceHash: sha256Hex(nonce) }) };
+    const answers = await Promise.all([1, 2, 3, 4].map(i => call(i % 2 ? one : two, "POST", "/auth/session", { body })));
+    assert.deepEqual(answers.map(a => a.status).sort(), [200, 401, 401, 401]);
+    // A challenge made up by the app, or an old one.
+    const invented = { provider: "apple", nonce: "x".repeat(43), identityToken: simulation.identityToken({ subject: "replay", nonceHash: sha256Hex("x".repeat(43)) }) };
+    assert.equal((await call(one, "POST", "/auth/session", { body: invented })).body.error, "sign_in_expired");
+  });
+
+  test("an e-mail, a local id, guest or the app's shared key open nothing", async () => {
+    for (const provider of ["guest", "email", "__proto__", "constructor", undefined, 5]) {
+      const { body: { nonce } } = await call(one, "POST", "/auth/challenge");
+      const answer = await call(one, "POST", "/auth/session", { body: { provider, nonce, id: "guest", email: "a@example.com", identityToken: simulation.identityToken({ subject: "x", nonceHash: sha256Hex(nonce) }) } });
+      assert.equal(answer.status, 400, String(provider));
+    }
+    const key = { "X-App-Key": "unit-test-app-key" };
+    for (const session of [undefined, "guest", "unit-test-app-key", "A".repeat(43)]) {
+      for (const [method, path] of [["GET", "/credits?environment=simulation"], ["POST", "/purchases"], ["POST", "/operations"], ["POST", `/operations/${randomUUID()}/confirm`], ["POST", "/account/deletion"]]) {
+        const answer = await call(one, method, path, { session, headers: key, body: method === "POST" ? {} : undefined });
+        assert.equal(answer.status, 401, `${method} ${path}`);
+        assert.equal(answer.body.error, "session_ended");
+      }
+    }
+  });
+
+  test("sign-ins are limited for one address; a signed-in account is not held up by its neighbours", async () => {
+    const session = await account(one, "limit-neighbour"), headers = { "X-Test-Caller": `limited-${randomUUID()}` };
+    const statuses = [];
+    for (let i = 0; i < 31; i += 1) statuses.push((await call(one, "POST", "/auth/challenge", { headers })).status);
+    assert.deepEqual(statuses, [...Array(30).fill(200), 429]);
+    assert.equal((await call(one, "GET", "/credits?environment=simulation", { session, headers })).status, 200);
+    assert.equal((await call(one, "POST", "/auth/challenge")).status, 200);
+  });
+
+  test("signing out ends one phone's session only; a session also ends by itself", async () => {
+    const a = await account(one, "sign-out"), b = await account(one, "sign-out");
+    assert.equal((await call(one, "DELETE", "/auth/session", { session: a })).status, 200);
+    assert.equal((await credits(two, a)).error, "session_ended");
+    assert.equal((await credits(two, b)).available, 0);
+    clock = 86_400_000 + 1;
+    try { assert.equal((await credits(two, b)).error, "session_ended"); } finally { clock = 0; }
+    const { rows } = await admin.query("SELECT token_hash FROM sessions");
+    assert.ok(!rows.some(r => r.token_hash.toString("utf8").includes(b.sessionToken)), "tokens are stored as hashes");
+  });
+
+  // MARK: Purchases
+
+  test("packs add exactly 3, 5 and 10, and add up", async () => {
+    const me = await account(one, "packs");
+    for (const [productId, total] of [[THREE, 3], [FIVE, 8], [TEN, 18]]) {
+      const { status, body } = await buy(one, me, productId).sent;
+      assert.equal(status, 200);
+      assert.equal(body.status, "credited");
+      assert.equal(body.credits.available, total);
+    }
+    assert.equal((await buy(one, me, THREE, { quantity: 2 }).sent).body.credits.available, 24);
+  });
+
+  test("the same transaction is credited once, from any phone, account or instance", async () => {
+    const me = await account(one, "once"), other = await account(two, "once-other");
+    const signedTransaction = simulation.signStoreData(simulation.purchase({ productId: FIVE, appAccountToken: me.appAccountToken }));
+    const answers = await Promise.all(Array.from({ length: 24 }, (_, i) =>
+      call(i % 2 ? one : two, "POST", "/purchases", { session: i % 3 ? me : other, body: { signedTransaction } })));
+    assert.ok(answers.every(a => a.status === 200));
+    assert.ok(answers.filter((_, i) => i % 3).filter(a => a.body.status === "credited").length <= 1);
+    // The other account is told only that the purchase is not its own, with no balance or id.
+    for (const a of answers.filter((_, i) => i % 3 === 0)) assert.deepEqual(a.body, { status: "other_account" });
+    assert.equal((await credits(one, me)).available, 5);
+    assert.equal((await credits(one, other)).available, 0);
+  });
+
+  test("a purchase that is not ours, not signed by the store or not tied to an account adds nothing", async () => {
+    const me = await account(one, "bad-purchase");
+    const good = () => simulation.purchase({ productId: FIVE, appAccountToken: me.appAccountToken });
+    const otherChain = makeChain(), unmarked = makeChain({ marks: false });
+    const send = signedTransaction => call(one, "POST", "/purchases", { session: me, body: { signedTransaction } });
+    const cases = {
+      "another root": [simulation.signStoreData(good(), { by: otherChain }), 422],
+      "our root sent with another signer": [simulation.signStoreData(good(), { by: { key: otherChain.key, x5c: simulation.chain.x5c } }), 422],
+      "certificate not meant for store data": [simulation.signStoreData(good(), { by: unmarked }), 422],
+      "a balance declared by the app": [undefined, 400],
+      "not a token": ["a.b.c", 400],
+      "another app": [simulation.signStoreData({ ...good(), bundleId: "com.other.app" }), 422],
+      "a subscription": [simulation.signStoreData({ ...good(), productId: "com.promptmaschine.pro.monthly", type: "Auto-Renewable Subscription" }), 422],
+      "an unknown pack": [simulation.signStoreData({ ...good(), productId: "com.promptmaschine.generations.1000" }), 422],
+      "an inherited name": [simulation.signStoreData({ ...good(), productId: "constructor" }), 422],
+      "the production store": [simulation.signStoreData({ ...good(), environment: "Production" }), 422],
+      "the sandbox store": [simulation.signStoreData({ ...good(), environment: "Sandbox" }), 422],
+      "quantity zero": [simulation.signStoreData({ ...good(), quantity: 0 }), 422],
+      "half a pack": [simulation.signStoreData({ ...good(), quantity: 1.5 }), 422],
+      "shared by family": [simulation.signStoreData({ ...good(), inAppOwnershipType: "FAMILY_SHARED" }), 422],
+      "no account": [simulation.signStoreData({ ...good(), appAccountToken: undefined }), 422],
+      "an unknown account": [simulation.signStoreData({ ...good(), appAccountToken: randomUUID() }), 422],
+    };
+    for (const [name, [signed, status]] of Object.entries(cases)) assert.equal((await send(signed)).status, status, name);
+    const [head, , signature] = simulation.signStoreData(good()).split(".");
+    const changed = Buffer.from(JSON.stringify({ ...good(), quantity: 10 })).toString("base64url");
+    assert.equal((await send(`${head}.${changed}.${signature}`)).status, 422, "changed after signing");
+    assert.equal((await credits(one, me)).available, 0);
+  });
+
+  // MARK: Generation rights
+
+  test("the last credit, asked for by two phones for two songs at once, starts exactly one", async () => {
+    for (let round = 0; round < 8; round += 1) {
+      const a = await account(one, `last-${round}`), b = await account(two, `last-${round}`);
+      await buy(one, a, THREE).sent;
+      await use(one, a); await use(two, b);
+      const answers = await Promise.all([reserve(one, a), reserve(two, b)]);
+      assert.deepEqual(answers.map(r => r.status).sort(), [200, 409]);
+      const refused = answers.find(r => r.status === 409), started = answers.find(r => r.status === 200);
+      assert.equal(refused.body.error, "insufficient_credits");
+      assert.equal(refused.body.credits.available, 0);
+      assert.equal((await credits(one, a)).reserved, 1);
+      await finish(two, b, started.body.operation.operationId, "confirm");
+      assert.deepEqual(await money(one, a), { environment: "simulation", balance: 0, reserved: 0, available: 0 });
+    }
+  });
+
+  test("sixty simultaneous requests over five credits reserve exactly five", async () => {
+    const me = await account(one, "crowd");
+    await buy(one, me, FIVE).sent;
+    const answers = await Promise.all(Array.from({ length: 60 }, (_, i) => reserve(i % 2 ? one : two, me)));
+    assert.equal(answers.filter(a => a.status === 200).length, 5);
+    assert.ok(answers.filter(a => a.status !== 200).every(a => a.body.error === "insufficient_credits"));
+  });
+
+  test("repeated reserve, confirm and release change the balance once", async () => {
+    const me = await account(one, "repeat");
+    await buy(one, me, FIVE).sent;
+    const id = randomUUID(), project = randomUUID();
+    const reserved = await Promise.all(Array.from({ length: 10 }, (_, i) => reserve(i % 2 ? one : two, me, id, project)));
+    assert.ok(reserved.every(r => r.status === 200 && r.body.operation.state === "reserved" && r.body.credits.available === 4));
+    const confirmed = await Promise.all(Array.from({ length: 10 }, (_, i) => finish(i % 2 ? one : two, me, id, "confirm")));
+    assert.ok(confirmed.every(r => r.status === 200 && r.body.operation.debited && r.body.credits.balance === 4));
+    // A used right is not given back, and asking for the operation again only says what it is.
+    const refused = await finish(one, me, id, "release");
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.error, "already_confirmed");
+    assert.equal((await reserve(one, me, id, project)).body.operation.state, "confirmed");
+    assert.equal((await call(two, "GET", `/operations/${id}`, { session: me })).body.operation.state, "confirmed");
+
+    const dropped = randomUUID();
+    await reserve(one, me, dropped);
+    const released = await Promise.all(Array.from({ length: 10 }, (_, i) => finish(i % 2 ? one : two, me, dropped, "release")));
+    assert.ok(released.every(r => r.status === 200 && r.body.credits.available === 4 && r.body.credits.reserved === 0));
+  });
+
+  test("a release that overtakes its reservation closes the attempt: nothing stays set aside", async () => {
+    const me = await account(one, "overtaken"), other = await account(one, "overtaken-other");
+    await buy(one, me, THREE).sent;
+    const release = (server, session, id, projectId) => call(server, "POST", `/operations/${id}/release`, { session, body: { projectId, environment: "simulation" } });
+    const id = randomUUID(), project = randomUUID();
+    assert.equal((await release(two, me, id, project)).body.operation.state, "released");
+    const late = await reserve(one, me, id, project);
+    assert.equal(late.body.operation.state, "released");
+    assert.equal(late.body.credits.available, 3);
+    // The song itself can still be written, by its next attempt.
+    const next = await reserve(one, me, randomUUID(), project);
+    assert.equal(next.body.operation.state, "reserved");
+    assert.equal((await release(one, me, next.body.operation.operationId, project)).body.credits.available, 3);
+    // Together, in whichever order they arrive.
+    for (let round = 0; round < 40; round += 1) {
+      const attempt = randomUUID(), song = randomUUID();
+      await Promise.all([reserve(one, me, attempt, song), release(two, me, attempt, song)]);
+      assert.deepEqual(await money(one, me), { environment: "simulation", balance: 3, reserved: 0, available: 3 });
+    }
+    // Somebody else's attempt is still unknown to them.
+    const mine = randomUUID();
+    await reserve(one, me, mine);
+    assert.equal((await release(one, other, mine, randomUUID())).status, 404);
+    assert.equal((await credits(one, me)).reserved, 1);
+    assert.equal((await finish(one, me, randomUUID(), "release")).status, 404);
+  });
+
+  test("one song takes a second credit only for a new version asked for", async () => {
+    const me = await account(one, "same-song");
+    await buy(one, me, THREE).sent;
+    const project = randomUUID(), first = randomUUID();
+    await reserve(one, me, first, project);
+    assert.equal((await reserve(two, me, randomUUID(), project)).body.error, "project_busy");
+    await finish(one, me, first, "confirm");
+    assert.equal((await reserve(two, me, randomUUID(), project)).body.error, "project_already_paid");
+    const again = await reserve(two, me, randomUUID(), project, { regeneration: true });
+    assert.equal(again.status, 200);
+    assert.equal(again.body.credits.available, 1);
+  });
+
+  test("another account cannot read, confirm, release or reuse an operation", async () => {
+    const me = await account(one, "mine"), other = await account(one, "not-mine");
+    await buy(one, me, THREE).sent; await buy(one, other, THREE).sent;
+    const id = randomUUID(), project = randomUUID();
+    await reserve(one, me, id, project);
+    assert.equal((await call(one, "GET", `/operations/${id}`, { session: other })).status, 404);
+    for (const how of ["confirm", "release"]) assert.equal((await finish(one, other, id, how)).status, 404);
+    assert.equal((await reserve(one, other, id, project)).body.error, "operation_conflict");
+    assert.equal((await reserve(one, me, id, randomUUID())).body.error, "operation_conflict");
+    assert.equal((await credits(one, other)).available, 3);
+  });
+
+  test("an abandoned reservation comes back; a late confirm uses one credit, or none when they are gone", async () => {
+    const me = await account(one, "late");
+    await buy(one, me, THREE).sent;
+    const late = randomUUID(), gone = randomUUID();
+    await reserve(one, me, late); await reserve(one, me, gone);
+    assert.equal((await credits(one, me)).available, 1);
+    clock = 31 * 60_000;
+    try {
+      assert.deepEqual(await money(two, me), { environment: "simulation", balance: 3, reserved: 0, available: 3 });
+      const confirmed = await finish(two, me, late, "confirm");
+      assert.equal(confirmed.body.operation.debited, true);
+      assert.equal(confirmed.body.credits.available, 2);
+      await use(one, me); await use(one, me);
+      // Its song is saved on the phone; with nothing left it stays, and the balance does not go below zero.
+      const unpaid = await finish(one, me, gone, "confirm");
+      assert.deepEqual([unpaid.status, unpaid.body.operation.state, unpaid.body.operation.debited, unpaid.body.credits.balance], [200, "confirmed", false, 0]);
+      assert.equal((await finish(one, me, gone, "confirm")).body.credits.balance, 0);
+      // A later purchase is not asked to pay for it.
+      assert.equal((await buy(one, me, THREE).sent).body.credits.available, 3);
+    } finally { clock = 0; }
+  });
+
+  // MARK: Refunds
+
+  test("a refund takes unused credits once, however often and from wherever it comes", async () => {
+    const me = await account(one, "refund");
+    const { purchase, sent } = buy(one, me, FIVE);
+    await sent;
+    await use(one, me); await use(one, me);
+    const refund = { ...purchase, revocationDate: now(), revocationReason: 0 };
+    const id = randomUUID(), signedDate = now() + 1000;
+    const answers = await Promise.all([one, two, one, two].map(s => notify(s, { type: "REFUND", transaction: refund, id, signedDate })));
+    assert.ok(answers.every(a => a.status === 200));
+    // The same refund under a new notification id, and the refunded transaction sent by the phone.
+    await notify(one, { type: "REFUND", transaction: refund, signedDate: signedDate + 5 });
+    const sentAgain = await call(one, "POST", "/purchases", { session: me, body: { signedTransaction: simulation.signStoreData({ ...refund, signedDate: signedDate + 10 }) } });
+    assert.equal(sentAgain.body.status, "refunded");
+    assert.equal((await credits(one, me)).balance, 0, "3 unused credits are taken; the 2 used leave no debt");
+    // The original transaction delivered again credits nothing.
+    const replay = await call(two, "POST", "/purchases", { session: me, body: { signedTransaction: simulation.signStoreData(purchase) } });
+    assert.equal(replay.body.status, "refunded");
+    assert.equal((await buy(one, me, THREE).sent).body.credits.available, 3, "a later purchase is whole");
+  });
+
+  test("refund and reversal give the same balance in any order", async () => {
+    const orders = [["buy", "refund", "reversed"], ["buy", "reversed", "refund"], ["refund", "buy", "reversed"], ["refund", "reversed", "buy"],
+      ["reversed", "buy", "refund"], ["reversed", "refund", "buy"]];
+    for (const order of orders) {
+      const me = await account(one, `order-${order.join("-")}`);
+      const purchase = simulation.purchase({ productId: FIVE, appAccountToken: me.appAccountToken });
+      const steps = {
+        buy: () => call(one, "POST", "/purchases", { session: me, body: { signedTransaction: simulation.signStoreData(purchase) } }),
+        refund: () => notify(two, { type: "REFUND", transaction: { ...purchase, revocationDate: now() }, signedDate: now() + 1000 }),
+        reversed: () => notify(one, { type: "REFUND_REVERSED", transaction: purchase, signedDate: now() + 60_000 }),
+      };
+      for (const step of order) assert.equal((await steps[step]()).status, 200);
+      assert.equal((await credits(one, me)).available, 5, order.join(" → "));
+    }
+    const refunded = await account(one, "order-refund-first");
+    const purchase = simulation.purchase({ productId: FIVE, appAccountToken: refunded.appAccountToken });
+    await notify(one, { type: "REFUND", transaction: { ...purchase, revocationDate: now() } });
+    assert.equal((await call(one, "POST", "/purchases", { session: refunded, body: { signedTransaction: simulation.signStoreData(purchase) } })).body.status, "refunded");
+    assert.equal((await credits(one, refunded)).available, 0);
+  });
+
+  test("a refund waits for a running generation and takes its credit only if it comes back", async () => {
+    for (const [how, left] of [["release", 0], ["confirm", 0]]) {
+      const me = await account(one, `refund-running-${how}`);
+      const { purchase, sent } = buy(one, me, THREE);
+      await sent;
+      const id = randomUUID();
+      await reserve(one, me, id);
+      await notify(one, { type: "REFUND", transaction: { ...purchase, revocationDate: now() } });
+      assert.deepEqual(await money(one, me), { environment: "simulation", balance: 1, reserved: 1, available: 0 });
+      await finish(one, me, id, how);
+      assert.equal((await credits(one, me)).balance, left, how);
+      assert.equal((await buy(one, me, FIVE).sent).body.credits.available, 5, "nothing is taken from a later purchase");
+    }
+  });
+
+  test("a partial refund takes whole credits; a request for consumption data is not a refund", async () => {
+    const me = await account(one, "partial");
+    const { purchase, sent } = buy(one, me, TEN);
+    await sent;
+    for (const type of ["CONSUMPTION_REQUEST", "REFUND_DECLINED", "TEST"]) {
+      assert.equal((await notify(one, { type, transaction: type === "TEST" ? undefined : purchase })).status, 200);
+      assert.equal((await credits(one, me)).available, 10, type);
+    }
+    await notify(one, { type: "REFUND", transaction: { ...purchase, revocationDate: now(), revocationPercentage: 45_500 } });
+    assert.equal((await credits(one, me)).available, 6);
+  });
+
+  test("a purchase announced only by the store reaches its account; forged notifications are refused", async () => {
+    const me = await account(one, "announced");
+    const purchase = simulation.purchase({ productId: THREE, appAccountToken: me.appAccountToken });
+    await notify(one, { type: "ONE_TIME_CHARGE", transaction: purchase });
+    assert.equal((await credits(one, me)).available, 3);
+    const forged = simulation.signStoreData({ notificationType: "REFUND_REVERSED", notificationUUID: randomUUID(), data: { bundleId: "com.Traian.PromptMaschine.Prompt-Maschine", environment: "Simulation" } }, { by: makeChain() });
+    assert.equal((await call(one, "POST", "/app-store/notifications", { body: { signedPayload: forged } })).status, 422);
+    // For somebody unknown: noted, so that Apple does not send it for days.
+    assert.equal((await notify(one, { type: "REFUND", transaction: { ...purchase, transactionId: "sim-x", appAccountToken: randomUUID(), revocationDate: now() } })).status, 200);
+    assert.equal((await credits(one, me)).available, 3);
+  });
+
+  // MARK: Durability
+
+  test("the balance survives a restart of the server and of the database; the purchase is not credited again", async () => {
+    const me = await account(one, "restart");
+    const { purchase, sent } = buy(one, me, FIVE);
+    await sent;
+    for (let i = 0; i < 3; i += 1) await use(one, me);
+    const running = randomUUID();
+    await reserve(one, me, running);
+    const third = await startServer();
+    await third.stop();
+    database.restart();
+    const again = await startServer();
+    assert.deepEqual(await money(again, me), { environment: "simulation", balance: 2, reserved: 1, available: 1 });
+    const replay = await call(again, "POST", "/purchases", { session: me, body: { signedTransaction: simulation.signStoreData(purchase) } });
+    assert.equal(replay.body.status, "already_credited");
+    assert.equal((await finish(again, me, running, "release")).body.credits.available, 2);
+    // The other instances recover their connections by themselves.
+    assert.equal((await credits(two, me)).available, 2);
+  });
+
+  test("a database that does not answer is 'try again', and nothing is half done", async () => {
+    const me = await account(one, "down");
+    await buy(one, me, THREE).sent;
+    const lonely = await startServer();
+    await lonely.credits.close();
+    const id = randomUUID();
+    const answer = await reserve(lonely, me, id);
+    assert.equal(answer.status, 503);
+    assert.equal(answer.body.error, "credits_unavailable");
+    assert.equal((await call(one, "GET", `/operations/${id}`, { session: me })).status, 404);
+    assert.equal((await credits(one, me)).available, 3);
+  });
+
+  test("the database itself refuses a negative balance and a changed ledger line", async () => {
+    const me = await account(one, "guards");
+    await buy(one, me, THREE).sent;
+    await assert.rejects(admin.query("UPDATE credit_balances SET balance = -1 WHERE account_id = $1", [me.accountId]), /check constraint/);
+    await assert.rejects(admin.query("UPDATE credit_balances SET reserved = 4 WHERE account_id = $1", [me.accountId]), /check constraint/);
+    await assert.rejects(admin.query("UPDATE ledger_entries SET credits = 100 WHERE account_id = $1", [me.accountId]), /cannot be changed/);
+    await assert.rejects(admin.query("DELETE FROM ledger_entries WHERE account_id = $1", [me.accountId]), /cannot be changed/);
+  });
+
+  test("logs carry no account, token, transaction or song id", async () => {
+    const { rows } = await admin.query(`SELECT id::text AS v FROM accounts UNION ALL SELECT app_account_token::text FROM accounts
+      UNION ALL SELECT transaction_id FROM store_transactions UNION ALL SELECT id::text FROM operations UNION ALL SELECT project_id::text FROM operations
+      UNION ALL SELECT subject FROM account_identities`);
+    const text = logs.join("\n");
+    assert.ok(logs.length > 300);
+    for (const { v } of rows) assert.ok(!text.includes(v), v);
+    assert.ok(!/eyJ|Bearer/.test(text));
+    assert.match(text, /POST \/operations\/:id\/confirm ok/);
+  });
+
+  test("migrations apply once, notice a changed file and can be undone", async () => {
+    const copy = await startDatabase();
+    const pool = createPool({ connectionString: copy.url });
+    try {
+      const [a, b] = await Promise.all([migrate(pool), migrate(pool)]);
+      assert.deepEqual([...a, ...b], ["001_account_credits.sql", "002_deletion_free_songs_steps.sql", "003_unused_sessions.sql"]);
+      assert.deepEqual(await migrate(pool), []);
+      await pool.query("UPDATE schema_migrations SET checksum = 'other'");
+      await assert.rejects(migrate(pool), /changed after it was applied/);
+      await assert.rejects(rollback(pool, 1), /not the last one/);
+      assert.equal(await rollback(pool, 3), "003_unused_sessions.sql");
+      assert.equal(await rollback(pool, 2), "002_deletion_free_songs_steps.sql");
+      assert.equal(await rollback(pool, 1), "001_account_credits.sql");
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM pg_tables WHERE schemaname = 'public'")).rows[0].n, 1);
+      assert.deepEqual(await migrate(pool), ["001_account_credits.sql", "002_deletion_free_songs_steps.sql", "003_unused_sessions.sql"]);
+    } finally {
+      await pool.end();
+      copy.stop();
+    }
+  });
+});
