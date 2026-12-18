@@ -15,7 +15,8 @@ async function main() {
       console.log(`Rolled back ${name}`);
     } else if (process.argv.includes("--check")) {
       const report = await auditBalances(pool);
-      console.log(`Balances checked: ${report.checked}. Different from the ledger: ${report.wrong}.`);
+      console.log(`Balances checked: ${report.checked}. Different from the ledger or the packs: ${report.wrong}.`
+        + ` Open notes for reconciliation: ${report.reconcile}.`);
       if (report.wrong) process.exitCode = 1;
     } else {
       const added = await migrate(pool);

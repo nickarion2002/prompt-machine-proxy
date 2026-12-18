@@ -62,9 +62,19 @@ No secret is in this repository. The server starts only with a complete configur
   environment, whoever sends it and however often.
 - **A release** may arrive before the reservation it gives up (a cancel while the request is on its way). With the song's
   `projectId` and `environment` it closes that id, so the late reservation sets nothing aside.
-- **A refund** takes back unused credits, never below zero, whichever purchase they came from: with 5 bought and used,
-  then 3 bought, a refund of the 5 takes the 3. Bought after the refund, the 3 stay. (An open decision.) A request for
-  consumption data is not a refund.
+- **A pack keeps its own credits** (migration 4, Nick's decision of 18 Dec 2026). Every credit set aside, used, given
+  back or refunded belongs to the purchase it came from. A credit is taken from the pack bought first that has one free
+  (the same purchase time: the lower transaction id), in each account and store environment on its own.
+- **A refund** takes back only what is left unused of the refunded pack, never below zero, never from another pack:
+  - bought 5, used 5, bought 3, then the 5 refunded: nothing is taken, the balance stays **3**;
+  - bought 5, used 2, bought 3, then the 5 refunded: its 3 unused go, the balance is **3**;
+  - a credit of that pack set aside for a running generation is taken if it comes back, and stays used if its song is
+    saved. Given back after the refund, it never becomes free again;
+  - a partial refund takes whole credits of that pack only (`revocationPercentage`, rounded down);
+  - the same refund sent again, by Apple or by a phone, or an older one arriving late, changes nothing;
+  - `REFUND_REVERSED` gives back to that pack exactly what its refund took, once: after the first example nothing, after
+    the second 3 (balance 6);
+  - a request for consumption data (`CONSUMPTION_REQUEST`), `REFUND_DECLINED` and every other type are only noted.
 - **Deletion** (`POST /v1/account/deletion`, with the request's own id and the balance the person was shown) ends every
   session and reservation at once. Another balance than the one shown: nothing is done, `balance_changed`. When it is due
   (`CREDITS_DELETION_GRACE_DAYS`) the identity is removed: what stays is the record of store transactions and their
@@ -87,6 +97,27 @@ No secret is in this repository. The server starts only with a complete configur
   (`generation.js`); a text the AI failed to give is not counted. Ten rights given back in 24 hours although the AI had
   answered close the account's new reservations until the next day (`too_many_failures`).
 
+## Reconciliation: credits from before migration 4
+
+Before migration 4 the server did not record which pack a used credit came from, and a refund took unused credits of
+any pack. Migration 4 does not guess. For each account and environment the credits there at that moment become a pool
+(`credit_balances.pooled`), spent before any pack; their purchases are marked `pooled` and give no credit themselves.
+Balances, ledger lines and purchases do not change. The migration writes a note in `credit_reconciliations` for:
+
+- `refund_before_004`: a refund applied by the old rule, which may have taken credits of another pack;
+- `refund_waiting_at_004`: a refund that was waiting for a running generation. It no longer takes anything by itself.
+
+After the migration:
+
+- `refund_of_pooled_pack`: a refund of a pooled purchase takes nothing by itself, so a balance is never cut on an origin
+  that was not recorded;
+- `refund_reversed_of_pooled_pack`: its reversal gives back what an earlier refund of that purchase had taken.
+
+A person decides each note with the ledger and Apple's transaction history, then sets `resolved_at` and `note`. A change
+of balance is never made by editing a table: it needs its own reviewed procedure, not part of this version.
+`npm run credits:migrate -- --check` prints how many notes are open; on 18 Dec 2026 the hosted database had no rows at
+all, so none are expected.
+
 ## Backup, restore, rollback
 
 ```bash
@@ -95,7 +126,7 @@ createdb credits_restored && pg_restore --no-owner --dbname=credits_restored cre
 CREDITS_DATABASE_URL=postgres:///credits_restored npm run credits:migrate -- --check
 ```
 
-`--check` compares every balance with the sum of its ledger lines and fails if one differs. After restoring an older
+`--check` compares every balance with the sum of its ledger lines, and with its pool and packs, and fails if one differs. After restoring an older
 backup, purchases made since then come back when the store sends them again (the app resends what it has not finished;
 Apple resends a notification for a few days). The rest are in Apple's transaction history and must be reconciled by hand.
 
@@ -106,6 +137,13 @@ Apple resends a notification for a few days). The rest are in Apple's transactio
 A migration is undone with the code of the version that added it: its undo file is only there. The version before does
 not have it, and from there `--rollback` stops with nothing changed.
 
+- Undo migration 4, without losing a balance: remove `CREDITS_ENABLED` first, so nothing changes meanwhile. Export
+  `credit_reconciliations` and close its open notes (`--rollback 4` stops, changing nothing, while one is open). Then,
+  from a copy of this version, `npm run credits:migrate -- --rollback 4`, then deploy the version before, then turn
+  credits on again. Balances, ledger lines, purchases and refunds stay; which pack each credit came from is forgotten,
+  and refunds work again by the old rule. **The version before must not run with credits on over the schema of migration
+  4**: its own refunds and confirmations can break the pack checks there and be refused. With credits off it does not
+  open the database. Applied again later, migration 4 pools every credit again.
 - Undo migration 3: deploy the version before, then at once, from a copy of this version,
   `npm run credits:migrate -- --rollback 3`. Sessions that ran out unused stay ended (their end becomes their date); one
   still within its first day gets its whole date again, as before. The version before also works on the schema of migration 3, but does not know
@@ -114,6 +152,18 @@ not have it, and from there `--rollback` stops with nothing changed.
   before deployed. Balances and purchases stay. The free songs of the day, the counts of generation requests and
   deletions still waiting for their day are forgotten: carry out the waiting ones first, or write down who asked.
 - Undo the whole schema: then `-- --rollback 1`. **It deletes every balance.** Back up first.
+
+## Order for publishing migration 4
+
+Credits stay off (`CREDITS_ENABLED=false`) until Nick approves turning them on.
+
+1. Back up the hosted database (`pg_dump`, as above) and keep the copy outside Render.
+2. With credits off, the version running now does not open the database. As the database owner: `npm run credits:migrate` (applies only `004_credits_by_pack.sql`), then
+   `credits/roles/004_pm_credits_app.sql`, then `npm run credits:migrate -- --check`: 0 different.
+3. Deploy this version. It must not run before migration 4: its queries name the new columns.
+4. Check the public routes and the logs as for the previous deployment. Credits stay off.
+
+Going back before credits are on: undo as above. Turning credits off never needs a migration to be undone.
 
 ## Before launch
 

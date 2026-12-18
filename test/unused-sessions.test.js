@@ -258,13 +258,14 @@ describe("sessions nobody uses", { skip: hasPostgres ? false : "PostgreSQL 17 is
     const copy = await startDatabase(), pool = createPool({ connectionString: copy.url });
     try {
       await migrate(pool);
+      assert.equal(await rollback(pool, 4), "004_credits_by_pack.sql");
       assert.equal(await rollback(pool, 3), "003_unused_sessions.sql");
       const token = randomBytes(32).toString("base64url");
       await pool.query("INSERT INTO accounts (id, app_account_token) VALUES ('11111111-1111-4111-8111-111111111111', '21111111-1111-4111-8111-111111111111')");
       await pool.query("INSERT INTO account_identities (provider, subject, account_id) VALUES ('google', 'older', '11111111-1111-4111-8111-111111111111')");
       await pool.query("INSERT INTO sessions (token_hash, account_id, expires_at) VALUES ($1, '11111111-1111-4111-8111-111111111111', $2)",
         [hash(token), new Date(T0 + 180 * DAY)]);
-      assert.deepEqual(await migrate(pool), ["003_unused_sessions.sql"]);
+      assert.deepEqual(await migrate(pool), ["003_unused_sessions.sql", "004_credits_by_pack.sql"]);
       const server = await startServer({}, copy.url);
       const older = { sessionToken: token };
       time = T0 + 30 * DAY;
@@ -299,13 +300,14 @@ describe("sessions nobody uses", { skip: hasPostgres ? false : "PostgreSQL 17 is
       time = real - HOUR;
       const recent = await account(server, "undo");
       await server.stop();
+      assert.equal(await rollback(pool, 4), "004_credits_by_pack.sql");
       assert.equal(await rollback(pool, 3), "003_unused_sessions.sql");
       // The version before reads a session like this: not ended and before its date.
       const valid = async session => (await pool.query("SELECT 1 FROM sessions WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > now()",
         [hash(session.sessionToken)])).rowCount === 1;
       assert.deepEqual([await valid(ranOut), await valid(usedEarly), await valid(recent)], [false, true, true]);
       assert.equal((await pool.query("SELECT count(*)::int AS n FROM information_schema.columns WHERE table_name = 'sessions' AND column_name IN ('used_at', 'unused_until')")).rows[0].n, 0);
-      assert.deepEqual(await migrate(pool), ["003_unused_sessions.sql"]);
+      assert.deepEqual(await migrate(pool), ["003_unused_sessions.sql", "004_credits_by_pack.sql"]);
     } finally {
       time = T0;
       await pool.end();

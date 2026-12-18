@@ -600,10 +600,11 @@ describe("account rights", { skip: hasPostgres ? false : "PostgreSQL 17 is not i
       await pool.query(`INSERT INTO credit_balances (account_id, environment, balance) VALUES ('11111111-1111-4111-8111-111111111111', 'simulation', 3)`);
       await pool.query(`INSERT INTO operations (id, account_id, environment, project_id, state, expires_at, source, free_day)
         VALUES ('31111111-1111-4111-8111-111111111111', '11111111-1111-4111-8111-111111111111', 'simulation', '41111111-1111-4111-8111-111111111111', 'reserved', now(), 'free', current_date)`);
+      assert.equal(await rollback(pool, 4), "004_credits_by_pack.sql");
       assert.equal(await rollback(pool, 3), "003_unused_sessions.sql");
       assert.equal(await rollback(pool, 2), "002_deletion_free_songs_steps.sql");
       assert.equal((await pool.query("SELECT balance FROM credit_balances")).rows[0].balance, 3);
-      assert.deepEqual(await migrate(pool), ["002_deletion_free_songs_steps.sql", "003_unused_sessions.sql"]);
+      assert.deepEqual(await migrate(pool), ["002_deletion_free_songs_steps.sql", "003_unused_sessions.sql", "004_credits_by_pack.sql"]);
       assert.equal((await pool.query("SELECT balance FROM credit_balances")).rows[0].balance, 3);
     } finally {
       await pool.end();

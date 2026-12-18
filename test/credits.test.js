@@ -438,6 +438,129 @@ describe("account credits", { skip: hasPostgres ? false : "PostgreSQL 17 is not 
     assert.equal((await credits(one, me)).available, 3);
   });
 
+  // MARK: Refunds by pack (migration 4)
+
+  const bought = async (server, session, productId, more) => { const { purchase, sent } = buy(server, session, productId, more); await sent; return purchase; };
+  const packs = async session => (await admin.query(
+    "SELECT product_id, used, held, refund_taken, refund_outstanding FROM store_transactions WHERE account_id = $1 ORDER BY purchased_at, transaction_id",
+    [session.accountId])).rows;
+
+  test("a refund takes only what is left of its own pack, and its reversal gives back only that, once", async () => {
+    // Bought 5, used all 5, bought 3, the 5 refunded: the 3 stay. Nothing was taken, so the reversal gives nothing.
+    const first = await account(one, "pack-used-up");
+    const five = await bought(one, first, FIVE, { purchaseDate: now() - 60_000 });
+    for (let i = 0; i < 5; i += 1) await use(one, first);
+    await bought(one, first, THREE);
+    await notify(one, { type: "REFUND", transaction: { ...five, revocationDate: now() }, signedDate: now() + 1000 });
+    assert.deepEqual(await money(one, first), { environment: "simulation", balance: 3, reserved: 0, available: 3 });
+    await notify(two, { type: "REFUND_REVERSED", transaction: five, signedDate: now() + 2000 });
+    assert.equal((await credits(one, first)).balance, 3);
+
+    // Bought 5, used 2, bought 3, the 5 refunded: its 3 unused go, the 3 stay. The reversal gives back those 3, once.
+    const second = await account(one, "pack-partly-used");
+    const other = await bought(one, second, FIVE, { purchaseDate: now() - 60_000 });
+    await use(one, second); await use(one, second);
+    await bought(one, second, THREE);
+    const refund = { ...other, revocationDate: now() };
+    await Promise.all([one, two, one].map(s => notify(s, { type: "REFUND", transaction: refund, signedDate: now() + 1000 })));
+    assert.deepEqual(await money(one, second), { environment: "simulation", balance: 3, reserved: 0, available: 3 });
+    assert.deepEqual((await packs(second)).map(p => [p.used, p.refund_taken]), [[2, 3], [0, 0]]);
+    await notify(one, { type: "REFUND_REVERSED", transaction: other, signedDate: now() + 2000 });
+    await notify(two, { type: "REFUND_REVERSED", transaction: other, signedDate: now() + 3000 });
+    // An older refund, delivered late, changes nothing.
+    await notify(two, { type: "REFUND", transaction: refund, signedDate: now() + 1500 });
+    assert.equal((await credits(one, second)).balance, 6);
+  });
+
+  test("credits are used from the pack bought first; a refund never touches another pack", async () => {
+    const me = await account(one, "oldest-first");
+    const three = await bought(one, me, THREE, { purchaseDate: now() - 60_000 });
+    const five = await bought(one, me, FIVE, { purchaseDate: now() - 30_000 });
+    await use(one, me);
+    assert.deepEqual((await packs(me)).map(p => [p.product_id, p.used]), [[THREE, 1], [FIVE, 0]]);
+    await notify(one, { type: "REFUND", transaction: { ...five, revocationDate: now() } });
+    assert.equal((await credits(one, me)).balance, 2, "the 5 bought later go whole; the 2 left of the 3 stay");
+    await notify(two, { type: "REFUND", transaction: { ...three, revocationDate: now() } });
+    assert.equal((await credits(one, me)).balance, 0);
+    assert.equal((await reserve(one, me)).body.error, "insufficient_credits");
+  });
+
+  test("a credit set aside keeps its pack: after that pack's refund it goes to the refund, never back to the balance", async () => {
+    for (const how of ["release", "confirm"]) {
+      const me = await account(one, `held-origin-${how}`);
+      const three = await bought(one, me, THREE, { purchaseDate: now() - 60_000 });
+      const id = randomUUID();
+      await reserve(one, me, id);
+      await bought(one, me, FIVE);
+      await notify(one, { type: "REFUND", transaction: { ...three, revocationDate: now() } });
+      assert.deepEqual(await money(one, me), { environment: "simulation", balance: 6, reserved: 1, available: 5 }, how);
+      await finish(one, me, id, how);
+      assert.deepEqual(await money(one, me), { environment: "simulation", balance: 5, reserved: 0, available: 5 }, how);
+      // Given back after the refund: the refund takes it. Used by its song: it stays used, with no debt.
+      assert.deepEqual((await packs(me)).map(p => [p.used, p.held, p.refund_taken, p.refund_outstanding]),
+        [[how === "confirm" ? 1 : 0, 0, how === "confirm" ? 2 : 3, 0], [0, 0, 0, 0]], how);
+    }
+  });
+
+  test("two phones and a refund at once: each credit of the refunded pack is used or taken back once, the other pack is untouched", async () => {
+    const me = await account(one, "refund-race");
+    const five = await bought(one, me, FIVE, { purchaseDate: now() - 60_000 });
+    await bought(one, me, THREE, { purchaseDate: now() - 30_000 });
+    await Promise.all([
+      use(one, me), use(two, me), use(one, me),
+      notify(two, { type: "REFUND", transaction: { ...five, revocationDate: now() } }),
+    ]);
+    const [refunded, later] = await packs(me);
+    assert.equal(refunded.used + refunded.refund_taken, 5);
+    assert.deepEqual([refunded.held, later.refund_taken], [0, 0]);
+    assert.equal((await credits(one, me)).balance, 3 - later.used);
+  });
+
+  test("credits from before migration 4 are a pool: spent first, and a refund of their pack takes nothing by itself and is noted", async () => {
+    const copy = await startDatabase(), pool = createPool({ connectionString: copy.url });
+    let server;
+    try {
+      await migrate(pool);
+      server = await startServer({ database: { connectionString: copy.url } });
+      const me = await account(server, "before-004");
+      await rollback(pool, 4);
+      // As the version before left it: 5 bought, 1 used, nothing recorded about which pack the 1 came from.
+      const old = simulation.purchase({ productId: FIVE, appAccountToken: me.appAccountToken, purchaseDate: now() - 86_400_000 });
+      await pool.query(`INSERT INTO credit_balances (account_id, environment, balance) VALUES ($1, 'simulation', 4)`, [me.accountId]);
+      await pool.query(`INSERT INTO store_transactions (environment, transaction_id, account_id, product_id, quantity, credits, purchased_at)
+        VALUES ('simulation', $1, $2, $3, 1, 5, $4)`, [old.transactionId, me.accountId, FIVE, new Date(old.purchaseDate)]);
+      await pool.query(`INSERT INTO ledger_entries (account_id, environment, kind, credits, entry_key) VALUES
+        ($1, 'simulation', 'purchase', 5, $2), ($1, 'simulation', 'debit', -1, $3)`,
+        [me.accountId, `purchase:simulation:${old.transactionId}`, `debit:${randomUUID()}`]);
+      assert.deepEqual(await migrate(pool), ["004_credits_by_pack.sql"]);
+      const { rows: [kept] } = await pool.query("SELECT balance, pooled, pooled_held FROM credit_balances WHERE account_id = $1", [me.accountId]);
+      assert.deepEqual(kept, { balance: 4, pooled: 4, pooled_held: 0 });
+
+      const three = await bought(server, me, THREE);
+      const id = await use(server, me);
+      assert.equal((await pool.query("SELECT pack_transaction_id FROM operations WHERE id = $1", [id])).rows[0].pack_transaction_id, null, "the pool is spent first");
+      await notify(server, { type: "REFUND", transaction: { ...old, revocationDate: now() } });
+      assert.equal((await credits(server, me)).balance, 6, "a refund of a pooled pack takes nothing by itself");
+      const { rows: notes } = await pool.query("SELECT reason, credits FROM credit_reconciliations WHERE account_id = $1", [me.accountId]);
+      assert.deepEqual(notes, [{ reason: "refund_of_pooled_pack", credits: 5 }]);
+      await notify(server, { type: "REFUND", transaction: { ...three, revocationDate: now() } });
+      assert.equal((await credits(server, me)).balance, 3, "a pack bought after the migration is refunded by its own credits");
+      const audit = await auditBalances(pool);
+      assert.deepEqual([audit.wrong, audit.reconcile], [0, 1]);
+
+      // Undoing migration 4 waits until a person has closed the notes, then keeps every balance.
+      await server.stop(); server = undefined;
+      await assert.rejects(rollback(pool, 4), /open notes/);
+      await pool.query("UPDATE credit_reconciliations SET resolved_at = now(), note = 'test'");
+      assert.equal(await rollback(pool, 4), "004_credits_by_pack.sql");
+      assert.equal((await pool.query("SELECT balance FROM credit_balances WHERE account_id = $1", [me.accountId])).rows[0].balance, 3);
+    } finally {
+      if (server) await server.stop().catch(() => {});
+      await pool.end();
+      copy.stop();
+    }
+  });
+
   // MARK: Durability
 
   test("the balance survives a restart of the server and of the database; the purchase is not credited again", async () => {
@@ -497,16 +620,17 @@ describe("account credits", { skip: hasPostgres ? false : "PostgreSQL 17 is not 
     const pool = createPool({ connectionString: copy.url });
     try {
       const [a, b] = await Promise.all([migrate(pool), migrate(pool)]);
-      assert.deepEqual([...a, ...b], ["001_account_credits.sql", "002_deletion_free_songs_steps.sql", "003_unused_sessions.sql"]);
+      assert.deepEqual([...a, ...b], ["001_account_credits.sql", "002_deletion_free_songs_steps.sql", "003_unused_sessions.sql", "004_credits_by_pack.sql"]);
       assert.deepEqual(await migrate(pool), []);
       await pool.query("UPDATE schema_migrations SET checksum = 'other'");
       await assert.rejects(migrate(pool), /changed after it was applied/);
       await assert.rejects(rollback(pool, 1), /not the last one/);
+      assert.equal(await rollback(pool, 4), "004_credits_by_pack.sql");
       assert.equal(await rollback(pool, 3), "003_unused_sessions.sql");
       assert.equal(await rollback(pool, 2), "002_deletion_free_songs_steps.sql");
       assert.equal(await rollback(pool, 1), "001_account_credits.sql");
       assert.equal((await pool.query("SELECT count(*)::int AS n FROM pg_tables WHERE schemaname = 'public'")).rows[0].n, 1);
-      assert.deepEqual(await migrate(pool), ["001_account_credits.sql", "002_deletion_free_songs_steps.sql", "003_unused_sessions.sql"]);
+      assert.deepEqual(await migrate(pool), ["001_account_credits.sql", "002_deletion_free_songs_steps.sql", "003_unused_sessions.sql", "004_credits_by_pack.sql"]);
     } finally {
       await pool.end();
       copy.stop();
