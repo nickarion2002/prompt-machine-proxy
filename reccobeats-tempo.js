@@ -9,12 +9,17 @@ function normalized(value) {
     .toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 }
 
+const videoLabel = /^(?:official (?:music )?(?:video|audio)|lyrics|visualizer|cu versuri|(?:4k|hd)(?: remaster)?)$/i;
+
 function referenceIdentity(youtubeTitle, youtubeChannel) {
-  // Remove presentation labels only at the end. Keep live/remix/remaster/cover
-  // qualifiers: those may identify a different recording or arrangement.
-  const title = String(youtubeTitle || "").trim().replace(
-    /\s*(?:\((?:official (?:music )?(?:video|audio)|lyrics|visualizer)\)|\[(?:official (?:music )?(?:video|audio)|lyrics|visualizer)\]|\|\s*official (?:music )?(?:video|audio))\s*$/i, "",
-  ).trim();
+  // A video may have several presentation labels. Preserve live, remix, cover,
+  // audio remasters and any unrecognized qualifier as part of the title.
+  let title = String(youtubeTitle || "").trim();
+  while (title) {
+    const suffix = /(?:\(([^()]+)\)|\[([^\[\]]+)\]|\|([^|]+))$/.exec(title);
+    if (!suffix || !videoLabel.test((suffix[1] || suffix[2] || suffix[3]).trim())) break;
+    title = title.slice(0, suffix.index).trim();
+  }
   const separator = /\s+[-–—]\s+/.exec(title);
   if (separator) {
     return { artist: title.slice(0, separator.index),
@@ -34,7 +39,7 @@ function trackMatchesReference(track, youtubeTitle, youtubeChannel) {
 }
 
 function createReccoBeatsTempo() {
-  // Per recording, not per YouTube title. Bounded process-local cache; a process
+  // Per Spotify recording or direct artist/title pair. Bounded local cache; a process
   // restart clears it. Concurrent requests for the same recording share a lookup.
   const cache = new Map();
   const inFlight = new Map();
@@ -74,18 +79,27 @@ function createReccoBeatsTempo() {
     }
 
     async function requestTempo() {
-      const exact = await getJSON(`${API}/track?ids=${encodeURIComponent(track.id)}`);
-      if (!Array.isArray(exact?.content)) throw Error("invalid response");
-      const spotifyHref = `https://open.spotify.com/track/${track.id}`;
-      let match = exact.content.find(item => item?.href === spotifyHref && matches(item));
+      let match;
+      if (track.id) {
+        const exact = await getJSON(`${API}/track?ids=${encodeURIComponent(track.id)}`);
+        if (!Array.isArray(exact?.content)) throw Error("invalid response");
+        const spotifyHref = `https://open.spotify.com/track/${track.id}`;
+        match = exact.content.find(item => item?.href === spotifyHref && matches(item));
+      }
       if (!match) {
         const url = new URL(`${API}/track/search`);
-        url.searchParams.set("searchText", track.name);
+        // Older Romanian YouTube titles use cedillas instead of comma-below.
+        // The search API distinguishes them even though artist matching doesn't.
+        const query = /[ăâîșțţ]/i.test(track.name + track.artists[0].name)
+          ? track.name.replace(/ş/g, "ș").replace(/Ş/g, "Ș").replace(/ţ/g, "ț").replace(/Ţ/g, "Ț")
+          : track.name;
+        url.searchParams.set("searchText", query);
+        url.searchParams.set("size", "50");
         const results = await getJSON(url);
         if (!Array.isArray(results?.content)) throw Error("invalid response");
         const candidates = results.content.filter(matches);
-        // Prefer the same recording (ISRC) if available, then the provider's
-        // first exact title + primary artist match. Never accept partial titles.
+        // Prefer the same recording (ISRC), then the most popular exact match.
+        candidates.sort((a, b) => (b.popularity || 0) - (a.popularity || 0));
         match = candidates.find(item => track.external_ids?.isrc
           && item.isrc === track.external_ids.isrc) || candidates[0];
       }
@@ -96,7 +110,8 @@ function createReccoBeatsTempo() {
         || tempo <= 0 || tempo >= 1000) return { missing: true };
       // Do not manufacture a meter, key, or other feature. These values belong
       // to ReccoBeats' analysis, not to Spotify's unavailable audio-features API.
-      return { tempo };
+      const trackId = /^https:\/\/open\.spotify\.com\/track\/([a-zA-Z0-9]{22})$/.exec(match.href)?.[1] ?? null;
+      return { trackId, trackName: match.trackTitle, artistName: match.artists[0].name, tempo };
     }
 
     try {
@@ -115,13 +130,10 @@ function createReccoBeatsTempo() {
     }
   }
 
-  async function getTempo(track, youtubeTitle, youtubeChannel) {
-    // Validate every reference, including cache hits; an artist-only match is
-    // insufficient even when a tempo is already cached for that Spotify ID.
-    if (!track?.id || !trackMatchesReference(track, youtubeTitle, youtubeChannel)) return null;
-    const cacheKey = `${track.id}:${normalized(track.name)}:${normalized(track.artists[0]?.name)}`;
+  async function lookupCached(track) {
+    const cacheKey = JSON.stringify([track.id ?? null, normalized(track.name), normalized(track.artists[0].name)]);
     const cached = cache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) return cached.tempo;
+    if (cached && cached.expiresAt > Date.now()) return cached.value;
     cache.delete(cacheKey);
     if (Date.now() < retryAfterUntil) return null;
     if (inFlight.has(cacheKey)) return inFlight.get(cacheKey);
@@ -131,17 +143,28 @@ function createReccoBeatsTempo() {
       // Do not cache transient errors/429/timeouts as a missing song.
       if (!result) return null;
       if (cache.size >= MAX_CACHE_ENTRIES) cache.delete(cache.keys().next().value);
-      const tempo = result.tempo ?? null;
-      cache.set(cacheKey, { tempo,
-        expiresAt: Date.now() + (tempo === null ? MISSING_CACHE_MS : TEMPO_CACHE_MS) });
-      return tempo;
+      const value = result.missing ? null : result;
+      cache.set(cacheKey, { value,
+        expiresAt: Date.now() + (value === null ? MISSING_CACHE_MS : TEMPO_CACHE_MS) });
+      return value;
     })();
     inFlight.set(cacheKey, pending);
     try { return await pending; } finally { inFlight.delete(cacheKey); }
   }
 
-  return { getTempo };
+  async function getTempo(track, youtubeTitle, youtubeChannel) {
+    if (!track?.id || !trackMatchesReference(track, youtubeTitle, youtubeChannel)) return null;
+    return (await lookupCached(track))?.tempo ?? null;
+  }
+
+  async function findByReference(youtubeTitle, youtubeChannel) {
+    const { artist, title } = referenceIdentity(youtubeTitle, youtubeChannel);
+    if (!normalized(artist) || !normalized(title)) return null;
+    return lookupCached({ name: title, artists: [{ name: artist }] });
+  }
+
+  return { getTempo, findByReference };
 }
 
-module.exports = { createReccoBeatsTempo, trackMatchesReference,
+module.exports = { createReccoBeatsTempo, trackMatchesReference, referenceIdentity,
   RECCOBEATS_TIMEOUT_MS, TEMPO_CACHE_MS };

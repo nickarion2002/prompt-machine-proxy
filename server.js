@@ -2,7 +2,7 @@ const express = require("express");
 const { createHmac, randomBytes, randomUUID } = require("node:crypto");
 const { createLyricsHandler, isLyricsGeneration } = require("./lyrics-generation");
 const { createYouTubeMetadata } = require("./youtube-metadata");
-const { createReccoBeatsTempo, trackMatchesReference } = require("./reccobeats-tempo");
+const { createReccoBeatsTempo, trackMatchesReference, referenceIdentity } = require("./reccobeats-tempo");
 const app = express();
 
 app.use(express.json());
@@ -16,6 +16,7 @@ const YOUTUBE_API_KEY = process.env.YOUTUBE_API_KEY;
 
 let spotifyAccessToken = null;
 let spotifyTokenExpiresAt = 0;
+let spotifyRetryAt = 0;
 const trackFeatureCache = new Map();
 const reccoBeatsTempo = createReccoBeatsTempo();
 
@@ -400,12 +401,11 @@ async function generate(req, res) {
 app.post("/api/generate", generate);
 
 app.post("/api/spotify/genre", async (req, res) => {
-  if (!SPOTIFY_CLIENT_ID || !SPOTIFY_CLIENT_SECRET) {
-    return res.status(500).json({ error: "Server misconfiguration: missing Spotify credentials." });
-  }
-
   const youtubeTitle = String(req.body?.youtubeTitle || "").trim();
   const youtubeChannel = String(req.body?.youtubeChannel || "").trim();
+  if (youtubeTitle.length > 512 || youtubeChannel.length > 512) {
+    return res.status(400).json({ error: "Reference too long." });
+  }
   if (!youtubeTitle && !youtubeChannel) {
     return res.status(400).json({ error: "Missing youtubeTitle or youtubeChannel." });
   }
@@ -423,12 +423,13 @@ app.post("/api/spotify/genre", async (req, res) => {
 
     const trackGenre = await lookupTrackGenre(youtubeTitle);
     if (trackGenre) return res.json({ genre: trackGenre, source: "spotify_track" });
-
-    return res.json({ genre: null });
   } catch (err) {
-    console.error("Spotify genre error:", err);
-    return res.status(500).json({ error: "Spotify genre lookup failed." });
+    logSpotifyFailure(err);
   }
+
+  const { artist, title } = referenceIdentity(youtubeTitle, youtubeChannel);
+  const genre = mapSpotifyGenres(await lookupLastFmTags(title, artist));
+  return res.json(genre ? { genre, source: "lastfm_track", artist } : { genre: null });
 });
 
 app.post("/api/spotify/track-features", async (req, res) => {
@@ -437,17 +438,16 @@ app.post("/api/spotify/track-features", async (req, res) => {
   res.once("finish", () => {
     console.log(`[track-features] complete id=${telemetry.id} status=${res.statusCode} source=${telemetry.source} tempo=${telemetry.tempo ?? "none"} fallback_ms=${telemetry.fallbackMs} elapsed_ms=${Date.now() - startedAt}`);
   });
-  if (!SPOTIFY_CLIENT_ID || !SPOTIFY_CLIENT_SECRET) {
-    return res.status(500).json({ error: "Server misconfiguration: missing Spotify credentials." });
-  }
-
   const youtubeTitle = String(req.body?.youtubeTitle || "").trim();
   const youtubeChannel = String(req.body?.youtubeChannel || "").trim();
+  if (youtubeTitle.length > 512 || youtubeChannel.length > 512) {
+    return res.status(400).json({ error: "Reference too long." });
+  }
   if (!youtubeTitle && !youtubeChannel) {
     return res.status(400).json({ error: "Missing youtubeTitle or youtubeChannel." });
   }
 
-  const cacheKey = normalize(`${youtubeTitle} ${youtubeChannel}`);
+  const cacheKey = JSON.stringify([youtubeTitle, youtubeChannel]);
   const cached = trackFeatureCache.get(cacheKey);
   if (cached && Date.now() - cached.savedAt < 24 * 60 * 60 * 1000) {
     return res.json(await withReccoBeatsTempo(cached.value, cached.track, youtubeTitle, youtubeChannel, telemetry));
@@ -456,11 +456,7 @@ app.post("/api/spotify/track-features", async (req, res) => {
   try {
     const token = await getSpotifyAccessToken();
     const track = await searchBestTrack(youtubeTitle, youtubeChannel, token);
-    if (!track?.id) {
-      const empty = { trackId: null, trackName: null, artistName: null, genres: [] };
-      trackFeatureCache.set(cacheKey, { savedAt: Date.now(), value: empty });
-      return res.json(empty);
-    }
+    if (!track?.id) return res.json(await directCatalogLookup(youtubeTitle, youtubeChannel, telemetry));
 
     const genres = await lookupGenresForTrack(track);
     const artistName = (track.artists || []).map((artist) => artist.name).filter(Boolean).join(", ");
@@ -471,11 +467,7 @@ app.post("/api/spotify/track-features", async (req, res) => {
       artistName,
       genres,
     };
-    if (lastfmTags.length) {
-      responseBody.lastfmTags = lastfmTags;
-      const lastfmGenre = mapSpotifyGenres(lastfmTags);
-      if (lastfmGenre && !responseBody.genre) responseBody.genre = lastfmGenre;
-    }
+    addTags(responseBody, lastfmTags);
 
     const audioFeatures = trackMatchesReference(track, youtubeTitle, youtubeChannel)
       ? await lookupAudioFeatures(track.id, token).catch(() => null) : null;
@@ -485,13 +477,41 @@ app.post("/api/spotify/track-features", async (req, res) => {
 
     // Cache Spotify metadata separately so a temporary ReccoBeats failure does
     // not suppress the fallback for the entire 24-hour metadata cache lifetime.
+    if (trackFeatureCache.size >= 10_000) trackFeatureCache.delete(trackFeatureCache.keys().next().value);
     trackFeatureCache.set(cacheKey, { savedAt: Date.now(), value: responseBody, track });
     return res.json(await withReccoBeatsTempo(responseBody, track, youtubeTitle, youtubeChannel, telemetry));
   } catch (err) {
-    console.error("Spotify track-features error:", err);
-    return res.status(500).json({ error: "Spotify track feature lookup failed." });
+    logSpotifyFailure(err);
+    return res.json(await directCatalogLookup(youtubeTitle, youtubeChannel, telemetry));
   }
 });
+
+function addTags(body, tags) {
+  if (!tags.length) return;
+  body.lastfmTags = tags;
+  const genre = mapSpotifyGenres(tags);
+  if (genre) body.genre = genre;
+}
+
+async function directCatalogLookup(youtubeTitle, youtubeChannel, telemetry) {
+  const startedAt = Date.now();
+  const { artist, title } = referenceIdentity(youtubeTitle, youtubeChannel);
+  // Run both lookups concurrently. Never infer BPM or meter from tags.
+  const [match, tags] = await Promise.all([
+    reccoBeatsTempo.findByReference(youtubeTitle, youtubeChannel),
+    lookupLastFmTags(title, artist),
+  ]);
+  telemetry.fallbackMs = Date.now() - startedAt;
+  const body = { trackId: null, trackName: null, artistName: null, genres: [] };
+  if (match) {
+    const { tempo, ...identity } = match;
+    Object.assign(body, identity, { audioFeatures: { tempo } });
+    telemetry.source = "reccobeats";
+    telemetry.tempo = tempo;
+  }
+  addTags(body, tags);
+  return body;
+}
 
 async function withReccoBeatsTempo(responseBody, track, youtubeTitle, youtubeChannel, telemetry) {
   if (!track?.id) return responseBody;
@@ -514,13 +534,42 @@ async function withReccoBeatsTempo(responseBody, track, youtubeTitle, youtubeCha
   return tempo === null ? responseBody : { ...responseBody, audioFeatures: { tempo } };
 }
 
+function logSpotifyFailure(err) {
+  if (err?.code !== "SPOTIFY_UNAVAILABLE") {
+    console.warn(`[spotify] catalog fallback status=${err?.status || "network_or_invalid_response"}`);
+  }
+}
+
+async function spotifyJSON(response, catalogAccess) {
+  // Spotify sometimes returns plain text for account restrictions. Never log
+  // provider response bodies or turn an unavailable catalog into an app error.
+  if (response.ok) return response.json();
+  response.body?.cancel().catch(() => {});
+  const { status } = response;
+  if (status === 401) spotifyAccessToken = null;
+  if (status === 429) {
+    const retry = response.headers.get("retry-after") || "";
+    const until = /^\d+$/.test(retry) ? Date.now() + Number(retry) * 1000
+      : Date.parse(retry) || Date.now() + 60_000;
+    spotifyRetryAt = Math.max(spotifyRetryAt, until);
+  } else if (catalogAccess && status === 403) {
+    // A 403 on audio-features alone says nothing about search access.
+    spotifyRetryAt = Math.max(spotifyRetryAt, Date.now() + 300_000);
+  }
+  throw Object.assign(new Error("Spotify unavailable"), { status });
+}
+
 async function getSpotifyAccessToken() {
+  if (!SPOTIFY_CLIENT_ID || !SPOTIFY_CLIENT_SECRET || Date.now() < spotifyRetryAt) {
+    throw Object.assign(new Error("Spotify unavailable"), { code: "SPOTIFY_UNAVAILABLE" });
+  }
   if (spotifyAccessToken && Date.now() < spotifyTokenExpiresAt) {
     return spotifyAccessToken;
   }
 
   const basic = Buffer.from(`${SPOTIFY_CLIENT_ID}:${SPOTIFY_CLIENT_SECRET}`).toString("base64");
   const response = await fetch("https://accounts.spotify.com/api/token", {
+    signal: AbortSignal.timeout(2000),
     method: "POST",
     headers: {
       "Authorization": `Basic ${basic}`,
@@ -529,10 +578,8 @@ async function getSpotifyAccessToken() {
     body: "grant_type=client_credentials",
   });
 
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(`Spotify token request failed: ${response.status} ${JSON.stringify(data)}`);
-  }
+  const data = await spotifyJSON(response, true);
+  if (!data?.access_token) throw Error("Missing Spotify token");
 
   spotifyAccessToken = data.access_token;
   spotifyTokenExpiresAt = Date.now() + Math.max(60, (data.expires_in || 3600) - 60) * 1000;
@@ -584,9 +631,7 @@ async function lookupTrackGenre(title) {
 }
 
 async function searchBestTrack(youtubeTitle, youtubeChannel, token) {
-  const cleanedArtist = cleanArtistName(youtubeChannel);
-  const titleArtist = artistFromTitle(youtubeTitle);
-  const cleanedTitle = cleanTrackQuery(youtubeTitle, cleanedArtist || titleArtist);
+  const { artist: cleanedArtist, title: cleanedTitle } = referenceIdentity(youtubeTitle, youtubeChannel);
   const queries = unique([
     cleanedTitle && cleanedArtist ? `${cleanedTitle} ${cleanedArtist}` : "",
     cleanedTitle && cleanedArtist ? `track:${cleanedTitle} artist:${cleanedArtist}` : "",
@@ -594,7 +639,7 @@ async function searchBestTrack(youtubeTitle, youtubeChannel, token) {
     youtubeTitle,
   ].filter(Boolean));
 
-  const targetArtist = normalize(cleanedArtist || titleArtist);
+  const targetArtist = normalize(cleanedArtist);
   const targetTitle = normalize(cleanedTitle);
   let bestTrack = null;
   let bestScore = -1;
@@ -610,6 +655,7 @@ async function searchBestTrack(youtubeTitle, youtubeChannel, token) {
     if (!tracks.length) continue;
 
     for (const track of tracks) {
+      if (trackMatchesReference(track, youtubeTitle, youtubeChannel)) return track;
       const score = scoreTrackMatch(track, targetTitle, targetArtist);
       if (score > bestScore) {
         bestTrack = track;
@@ -657,19 +703,9 @@ async function lookupGenresForTrack(track) {
 }
 
 async function lookupAudioFeatures(trackId, token) {
-  const response = await fetch(`https://api.spotify.com/v1/audio-features/${trackId}`, {
-    headers: { "Authorization": `Bearer ${token}` },
-  });
-
-  if (response.status === 401 || response.status === 403) {
-    console.warn(`Spotify audio-features unavailable: ${response.status}`);
-    return null;
-  }
-
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(`Spotify audio-features failed: ${response.status} ${JSON.stringify(data)}`);
-  }
+  if (Date.now() < spotifyRetryAt) return null;
+  const data = await spotifyGet(`https://api.spotify.com/v1/audio-features/${trackId}`, token);
+  if (!Number.isFinite(data?.tempo) || data.tempo <= 0 || data.tempo >= 1000) return null;
 
   return {
     tempo: data.tempo,
@@ -701,10 +737,10 @@ async function lookupLastFmTags(trackName, artistName) {
   url.searchParams.set("autocorrect", "1");
 
   try {
-    const response = await fetch(url);
+    const response = await fetch(url, { signal: AbortSignal.timeout(1500) });
     const data = await response.json();
     if (!response.ok) {
-      console.warn(`Last.fm tags unavailable: ${response.status} ${JSON.stringify(data)}`);
+      console.warn(`Last.fm tags unavailable: ${response.status}`);
       return [];
     }
 
@@ -727,13 +763,10 @@ async function lookupArtistGenreById(artistId) {
 
 async function spotifyGet(url, token) {
   const response = await fetch(url, {
+    signal: AbortSignal.timeout(2000),
     headers: { "Authorization": `Bearer ${token}` },
   });
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(`Spotify request failed: ${response.status} ${JSON.stringify(data)}`);
-  }
-  return data;
+  return spotifyJSON(response, new URL(url).pathname === "/v1/search");
 }
 
 function mapSpotifyGenres(genres) {
