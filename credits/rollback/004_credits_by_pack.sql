@@ -14,4 +14,4 @@ DROP INDEX operations_pack_open;
 ALTER TABLE operations DROP CONSTRAINT operations_pack_is_credit, DROP CONSTRAINT operations_pack, DROP COLUMN pack_transaction_id;
 ALTER TABLE credit_balances DROP CONSTRAINT credit_balances_pool, DROP COLUMN pooled, DROP COLUMN pooled_held;
 ALTER TABLE store_transactions DROP CONSTRAINT store_transactions_pack, DROP CONSTRAINT store_transactions_pooled,
-  DROP COLUMN used, DROP COLUMN held, DROP COLUMN pooled;
+  DROP COLUMN used, DROP COLUMN held, DROP COLUMN pooled, DROP COLUMN refund_late;

@@ -445,7 +445,7 @@ describe("account credits", { skip: hasPostgres ? false : "PostgreSQL 17 is not 
 
   const bought = async (server, session, productId, more) => { const { purchase, sent } = buy(server, session, productId, more); await sent; return purchase; };
   const packs = async session => (await admin.query(
-    "SELECT product_id, used, held, refund_taken, refund_outstanding FROM store_transactions WHERE account_id = $1 ORDER BY purchased_at, transaction_id",
+    "SELECT product_id, used, held, refund_taken, refund_outstanding, refund_late FROM store_transactions WHERE account_id = $1 ORDER BY purchased_at, transaction_id",
     [session.accountId])).rows;
 
   test("a refund takes only what is left of its own pack, and its reversal gives back only that, once", async () => {
@@ -629,6 +629,166 @@ describe("account credits", { skip: hasPostgres ? false : "PostgreSQL 17 is not 
       assert.deepEqual(await money(one, me), { environment: "simulation", balance: 5, reserved: 0, available: 5 });
       assert.deepEqual((await packs(me)).map(p => [p.used, p.held]), [[0, 0]]);
       assert.equal((await admin.query("SELECT count(*)::int AS n FROM credit_reconciliations WHERE account_id = $1", [me.accountId])).rows[0].n, 0);
+    } finally { clock = 0; }
+  });
+
+  // Pack A of 3 and pack B of 5. Song X is set aside at minute 0 and song Y at minute 10, both from A; at minute 15 two
+  // of A's 3 credits are refunded (revocationPercentage 66667): the refund takes A's free credit and waits for one of
+  // the two held. A pack's state below is [used, held, refund_taken, refund_outstanding].
+  const packState = async me => (await packs(me)).map(p => [p.used, p.held, p.refund_taken, p.refund_outstanding]);
+  async function twoSongsAndARefund(name) {
+    clock = 0;
+    const me = await account(one, name);
+    const three = await bought(one, me, THREE, { purchaseDate: now() - 60_000 });
+    await bought(one, me, FIVE);
+    const x = randomUUID(), y = randomUUID();
+    assert.equal((await reserve(one, me, x)).status, 200);
+    clock = 10 * 60_000;
+    assert.equal((await reserve(two, me, y)).status, 200);
+    clock = 15 * 60_000;
+    await notify(one, { type: "REFUND", transaction: { ...three, revocationDate: now(), revocationPercentage: 66_667 }, signedDate: now() });
+    assert.deepEqual(await money(one, me), { environment: "simulation", balance: 7, reserved: 2, available: 5 }, name);
+    assert.deepEqual(await packState(me), [[0, 2, 1, 1], [0, 0, 0, 0]], name);
+    return { me, three, x, y };
+  }
+  /// REFUND_REVERSED, delivered twice: the balance after it.
+  async function reversedTwice({ me, three }) {
+    await notify(two, { type: "REFUND_REVERSED", transaction: three, signedDate: now() + 60_000 });
+    await notify(one, { type: "REFUND_REVERSED", transaction: three, signedDate: now() + 120_000 });
+    return (await credits(one, me)).balance;
+  }
+  const notesOf = async runs => (await admin.query("SELECT count(*)::int AS n FROM credit_reconciliations WHERE account_id = ANY($1)",
+    [runs.map(run => run.me.accountId)])).rows[0].n;
+
+  test("a partial refund and two songs of its pack: X confirmed late leaves the refund waiting for Y, as confirmed in time", async () => {
+    const runs = [];
+    try {
+      for (const how of ["release", "confirm"]) {
+        // In time: X is confirmed at minute 20; the refund still waits for Y.
+        const inTime = await twoSongsAndARefund(`two-songs-in-time-${how}`);
+        runs.push(inTime);
+        clock = 20 * 60_000;
+        assert.equal((await finish(one, inTime.me, inTime.x, "confirm")).body.credits.balance, 6);
+        assert.deepEqual(await packState(inTime.me), [[1, 1, 1, 1], [0, 0, 0, 0]]);
+
+        // Late: X ran out at minute 30 and the refund took its credit; at 31 its phone confirms it, again and again, from
+        // both phones. The refund gives that credit to the song and waits for Y again: the same state as in time.
+        const late = await twoSongsAndARefund(`two-songs-late-${how}`);
+        runs.push(late);
+        clock = 31 * 60_000;
+        assert.deepEqual(await money(one, late.me), { environment: "simulation", balance: 6, reserved: 1, available: 5 });
+        assert.deepEqual(await packState(late.me), [[0, 1, 2, 0], [0, 0, 0, 0]]);
+        assert.equal((await packs(late.me))[0].refund_late, 1);
+        for (let i = 0; i < 3; i += 1) {
+          const confirmed = await finish(i % 2 ? one : two, late.me, late.x, "confirm");
+          assert.deepEqual([confirmed.status, confirmed.body.operation.debited, confirmed.body.credits.balance, confirmed.body.credits.available],
+            [200, true, 6, 5]);
+        }
+        assert.deepEqual(await packState(late.me), [[1, 1, 1, 1], [0, 0, 0, 0]], "the refund waits for Y again");
+        assert.equal((await packs(late.me))[0].refund_late, 0);
+
+        // Y given back at minute 32 (the refund takes it) or confirmed (it stays used), twice. B keeps its 5 throughout.
+        clock = 32 * 60_000;
+        for (const run of [inTime, late]) {
+          await finish(two, run.me, run.y, how);
+          await finish(one, run.me, run.y, how);
+          assert.deepEqual(await money(one, run.me), { environment: "simulation", balance: 5, reserved: 0, available: 5 }, how);
+          assert.deepEqual(await packState(run.me), [how === "release" ? [1, 0, 2, 0] : [2, 0, 1, 0], [0, 0, 0, 0]], how);
+          // Reversed: A has back what its refund took (2 when Y was given back, 1 when Y was used), B its 5.
+          assert.equal(await reversedTwice(run), how === "release" ? 7 : 6, how);
+          assert.deepEqual(await packState(run.me), [how === "release" ? [1, 0, 0, 0] : [2, 0, 0, 0], [0, 0, 0, 0]], how);
+        }
+      }
+
+      // Y given back before X's late confirm: the refund has its 2 and Y's credit is free. A new song meanwhile takes B's
+      // credit, not that one, which X's song then uses. The same end.
+      const first = await twoSongsAndARefund("two-songs-y-given-back-first");
+      runs.push(first);
+      clock = 31 * 60_000;
+      await finish(two, first.me, first.y, "release");
+      assert.deepEqual(await packState(first.me), [[0, 0, 2, 0], [0, 0, 0, 0]]);
+      const meanwhile = randomUUID();
+      assert.equal((await reserve(two, first.me, meanwhile)).status, 200);
+      assert.deepEqual(await packState(first.me), [[0, 0, 2, 0], [0, 1, 0, 0]], "the new song takes B's credit");
+      assert.equal((await finish(one, first.me, first.x, "confirm")).body.operation.debited, true);
+      await finish(two, first.me, meanwhile, "release");
+      assert.deepEqual(await money(one, first.me), { environment: "simulation", balance: 5, reserved: 0, available: 5 });
+      assert.deepEqual(await packState(first.me), [[1, 0, 2, 0], [0, 0, 0, 0]]);
+      assert.equal((await packs(first.me))[0].refund_late, 0);
+      assert.equal(await reversedTwice(first), 7);
+
+      // X ran out and is then given back by its phone: final, the refund keeps that credit; Y is used. As in time.
+      const given = await twoSongsAndARefund("two-songs-x-given-back");
+      runs.push(given);
+      clock = 31 * 60_000;
+      await finish(one, given.me, given.x, "release");
+      const after = await finish(two, given.me, given.x, "confirm");
+      assert.deepEqual([after.status, after.body.operation.state, after.body.operation.debited], [200, "released", false]);
+      assert.equal((await packs(given.me))[0].refund_late, 0);
+      await finish(two, given.me, given.y, "confirm");
+      assert.deepEqual(await money(one, given.me), { environment: "simulation", balance: 5, reserved: 0, available: 5 });
+      assert.deepEqual(await packState(given.me), [[1, 0, 2, 0], [0, 0, 0, 0]]);
+
+      assert.equal(await notesOf(runs), 0, "nothing for a person to look at");
+      assert.equal((await auditBalances(admin)).wrong, 0);
+    } finally { clock = 0; }
+  });
+
+  test("two songs of one pack run out at different times: whichever is confirmed first, the end is that of both in time", async () => {
+    const runs = [];
+    try {
+      for (const order of [["x", "y"], ["y", "x"]]) {
+        const run = await twoSongsAndARefund(`two-run-out-${order.join("-")}`);
+        runs.push(run);
+        clock = 31 * 60_000;
+        assert.equal((await credits(one, run.me)).balance, 6);
+        assert.deepEqual(await packState(run.me), [[0, 1, 2, 0], [0, 0, 0, 0]], "X ran out: the refund took its credit");
+        clock = 41 * 60_000;
+        assert.deepEqual(await money(one, run.me), { environment: "simulation", balance: 6, reserved: 0, available: 6 });
+        assert.deepEqual(await packState(run.me), [[0, 0, 2, 0], [0, 0, 0, 0]], "Y ran out: the refund had its 2, Y's credit is free");
+        assert.equal((await packs(run.me))[0].refund_late, 1);
+        for (const name of order) {
+          const confirmed = await finish(two, run.me, run[name], "confirm");
+          assert.equal(confirmed.body.operation.debited, true, order.join(" "));
+        }
+        for (const name of order) await finish(one, run.me, run[name], "confirm");
+        // Both used, the refund has the one left: as if both had been confirmed in time. B keeps its 5.
+        assert.deepEqual(await money(one, run.me), { environment: "simulation", balance: 5, reserved: 0, available: 5 }, order.join(" "));
+        assert.deepEqual(await packState(run.me), [[2, 0, 1, 0], [0, 0, 0, 0]], order.join(" "));
+        assert.equal((await packs(run.me))[0].refund_late, 0);
+        assert.equal(await reversedTwice(run), 6, order.join(" "));
+      }
+      assert.equal(await notesOf(runs), 0);
+    } finally { clock = 0; }
+  });
+
+  test("a refund that comes after a reservation ran out cannot tell whose credits it took: the late song is noted with its operation", async () => {
+    clock = 0;
+    const me = await account(one, "refund-after-run-out");
+    const three = await bought(one, me, THREE, { purchaseDate: now() - 60_000 });
+    await bought(one, me, FIVE);
+    const x = randomUUID();
+    await reserve(one, me, x);
+    clock = 31 * 60_000;
+    try {
+      assert.equal((await credits(one, me)).available, 8);
+      await notify(one, { type: "REFUND", transaction: { ...three, revocationDate: now() }, signedDate: now() });
+      assert.deepEqual(await packState(me), [[0, 0, 3, 0], [0, 0, 0, 0]], "all of A's 3 were free: the refund took them");
+      // Its song is saved: it stays, B does not pay, nothing is owed, and a person is told which operation it was.
+      const late = await finish(two, me, x, "confirm");
+      assert.deepEqual([late.status, late.body.operation.state, late.body.operation.debited, late.body.credits.balance], [200, "confirmed", false, 5]);
+      assert.equal((await finish(one, me, x, "confirm")).body.credits.balance, 5);
+      assert.deepEqual(await packState(me), [[0, 0, 3, 0], [0, 0, 0, 0]]);
+      const { rows: notes } = await admin.query(
+        "SELECT reason, credits, transaction_id, operation_id FROM credit_reconciliations WHERE account_id = $1", [me.accountId]);
+      assert.deepEqual(notes, [{ reason: "late_confirm_without_credit", credits: 1, transaction_id: three.transactionId, operation_id: x }]);
+      // Also found from the pack: a credit operation confirmed without a debit.
+      const { rows: songs } = await admin.query(
+        "SELECT id FROM operations WHERE account_id = $1 AND pack_transaction_id = $2 AND source = 'credit' AND state = 'confirmed' AND NOT debited",
+        [me.accountId, three.transactionId]);
+      assert.deepEqual(songs.map(song => song.id), [x]);
+      // Reversed: A's 3 come back, 8. Confirmed in time it would be 7: that one credit is what the note is about.
+      assert.equal(await reversedTwice({ me, three }), 8);
     } finally { clock = 0; }
   });
 

@@ -59,13 +59,18 @@ No secret is in this repository. The server starts only with a complete configur
 - **A late confirmation** (the reservation had expired while the phone was offline; its song was saved before) uses its
   credit where it was set aside, never anywhere else (migration 4):
   - a free credit of its own pack, or of the pool for a credit set aside from the pool, as a confirmation in time would;
-  - else, if that pack's refund took this very credit when the reservation ran out and still has it, the refund gives it
-    up to its song, as it would have for a confirmation in time. The balance does not change (one `refund_reversed`
-    line of +1 and the debit of −1), and a later `REFUND_REVERSED` gives back only what the refund still has;
+  - else, if that pack's refund took credits from reservations of the same pack that ran out (`refund_late`), one of
+    them goes to this song, as it would have for a confirmation in time. It need not be the credit of this very
+    reservation: a pack's credits are alike, so the end is the same whichever reservation ran out or was confirmed
+    first, and in whatever order the database returns them. The balance does not change (one `refund_reversed` line of
+    +1 and the debit of −1); the refund then waits again for the pack's held credits as far as it covers more (the
+    relations under **A refund**), and a later `REFUND_REVERSED` gives back only what it still has;
   - else the song is the person's, nothing is owed, nothing goes below zero, no other pack and no pool pays for it, and a
-    note `late_confirm_without_credit` is left for a person (see Reconciliation).
+    note `late_confirm_without_credit` naming the operation is left for a person (see Reconciliation).
 
-  The operation keeps the pack it was set aside from, debited or not.
+  The operation keeps the pack it was set aside from, debited or not. What a refund took from reservations that ran
+  out stays claimable only while one of them is neither confirmed nor given back; given back after it ran out, its
+  credit stays the refund's.
 - **A release is final.** A right given back by the phone, also one that had run out or was given back before it was
   asked for, is never confirmed afterwards: a confirm then changes nothing and answers `200` with the operation as it is
   (`released`, not debited), the same answer as a repeated release, so the phone removes it and stops sending it.
@@ -75,13 +80,22 @@ No secret is in this repository. The server starts only with a complete configur
   `projectId` and `environment` it closes that id, so the late reservation sets nothing aside.
 - **A pack keeps its own credits** (migration 4, Nick's decision of 18 Dec 2026). Every credit set aside, used, given
   back or refunded belongs to the purchase it came from. A credit is taken from the pack bought first that has one free
-  (the same purchase time: the lower transaction id), in each account and store environment on its own.
-- **A refund** takes back only what is left unused of the refunded pack, never below zero, never from another pack:
+  (the same purchase time: the lower transaction id), in each account and store environment on its own. A pack whose
+  refund holds credits that a late confirmation may still claim comes after the others, so that a new song does not
+  take the credit that confirmation would need.
+- **A refund** takes back only what is left unused of the refunded pack, never below zero, never from another pack.
+  After every change of a pack, whatever came before and in whatever order, its counts are:
+  `refund_taken = min(refund_credits, credits − used − held)` and
+  `refund_outstanding = min(held, refund_credits − refund_taken)`. So the refund has every credit it covers that no song
+  used and no generation holds, and waits for held ones only as far as it covers more; with none held it waits for
+  nothing. This is not asked of the pool (credits from before migration 4). `--check` counts every pack that differs.
   - bought 5, used 5, bought 3, then the 5 refunded: nothing is taken, the balance stays **3**;
   - bought 5, used 2, bought 3, then the 5 refunded: its 3 unused go, the balance is **3**;
   - a credit of that pack set aside for a running generation is taken if it comes back, and stays used if its song is
     saved. Given back after the refund, it never becomes free again;
-  - a partial refund takes whole credits of that pack only (`revocationPercentage`, rounded down);
+  - a partial refund takes whole credits of that pack only (`revocationPercentage`, rounded down). Pack of 3 with songs
+    X and Y running, 2 refunded: it takes the free one and waits for one of the two. X confirmed, in time or late: it
+    still waits for Y. Y given back: it takes it (balance of that pack 0); Y confirmed: it keeps 1;
   - the same refund sent again, by Apple or by a phone, or an older one arriving late, changes nothing;
   - `REFUND_REVERSED` gives back to that pack exactly what its refund took, once: after the first example nothing, after
     the second 3 (balance 6);
@@ -124,7 +138,15 @@ After the migration:
   that was not recorded;
 - `refund_reversed_of_pooled_pack`: its reversal gives back what an earlier refund of that purchase had taken;
 - `late_confirm_without_credit`: a song confirmed after its reservation ran out, whose own pack (or the pool) had no
-  credit left for it. Nothing was debited and no other pack paid; a person decides whether anything is owed.
+  credit left for it. Nothing was debited and no other pack paid; a person decides whether anything is owed. The note
+  names the operation (`operation_id`), its pack (`transaction_id`) and the account; the same songs are the credit
+  operations confirmed without a debit:
+  `SELECT id, project_id, settled_at FROM operations WHERE source = 'credit' AND state = 'confirmed' AND NOT debited`.
+  It happens when the pack was used up meanwhile by other songs, and when the pack's refund arrived only after the
+  reservation ran out: that refund took the credits that were free then, and whether this song's credit was among them
+  (or another reservation had taken it) is not recorded, so it is not given back by itself. Confirmed in time, the
+  balance would be the same and the refund would have one credit less: after a `REFUND_REVERSED` the account has that
+  one credit more.
 
 A person decides each note with the ledger and Apple's transaction history, then sets `resolved_at` and `note`. A change
 of balance is never made by editing a table: it needs its own reviewed procedure, not part of this version.
@@ -139,7 +161,8 @@ createdb credits_restored && pg_restore --no-owner --dbname=credits_restored cre
 CREDITS_DATABASE_URL=postgres:///credits_restored npm run credits:migrate -- --check
 ```
 
-`--check` compares every balance with the sum of its ledger lines, and with its pool and packs, and fails if one differs. After restoring an older
+`--check` compares every balance with the sum of its ledger lines, and with its pool and packs, and each pack's refund
+with the pack's counts, and fails if one differs. After restoring an older
 backup, purchases made since then come back when the store sends them again (the app resends what it has not finished;
 Apple resends a notification for a few days). The rest are in Apple's transaction history and must be reconciled by hand.
 
@@ -181,13 +204,21 @@ Keep it on its own branch until step 5, or turn auto-deploy off for the whole pr
 1. **What is there now, and a current backup.** Read the revision Render runs, `CREDITS_ENABLED`, the number of
    instances and whether a deploy is in progress. As the database owner: `SELECT version FROM schema_migrations`
    (1–3, not 4); the rows of `accounts`, `credit_balances`, `store_transactions`, `operations` (and how many are
-   `reserved`), `ledger_entries` and `store_notifications`; and the purchases with `refund_credits > 0` or
-   `refund_outstanding > 0`, each of which becomes a note in step 4. From a copy of the version running (`7528d3a`):
-   `npm run credits:migrate -- --check`, 0 different. Then `pg_dump --format=custom`, kept outside Render.
+   `reserved`), `ledger_entries` and `store_notifications`; and the notes migration 4 will write, counted apart:
+   `SELECT count(*) FROM store_transactions WHERE refund_credits > 0` (one `refund_before_004` each) and
+   `SELECT count(*) FROM store_transactions WHERE refund_outstanding > 0` (one `refund_waiting_at_004` each). A purchase
+   in both gives two notes: the expected number is the sum of the two counts, not one count with `OR`. From a copy of
+   the version running (`7528d3a`): `npm run credits:migrate -- --check`, 0 different. Then `pg_dump --format=custom`,
+   kept outside Render.
+
+   Before the pause, whoever holds Apple's App Store Server API key (not in this repository) confirms that the
+   notification history can be read for production and sandbox, with one query over the last hour. Without it, do not
+   go on: the window of step 2 could not be reconciled. Then write down the time the window begins, just before
+   step 2, in UTC.
 2. **Pause credits and stop every writer.** Set `CREDITS_ENABLED=false` (Render restarts the service). Wait until that
    deploy is live and no instance of the earlier one is left; `/v1/credits` must answer 404. As the owner, until it is
    so: `SELECT count(*) FROM pg_stat_activity WHERE usename = 'pm_credits_app'` gives 0, with no transaction open.
-   Write down the time the pause began. During the pause:
+   During the pause:
    - the published apps (1.7, and 1.8 with its approvals off) do not use `/v1`; `/api/generate` and the rest go on;
    - a build with account credits on (only test builds today) is told that the balance cannot be checked and starts
      nothing paid; its purchases stay unfinished on the phone and are sent again later; its reservations run out, and
@@ -199,8 +230,9 @@ Keep it on its own branch until step 5, or turn auto-deploy off for the whole pr
 4. **Migration 4, from a fresh copy of this version** (never another person's working copy), as the owner, with
    credits still off and the service's other variables set as for `--check`: `npm run credits:migrate` (it applies only
    `004_credits_by_pack.sql`, in one transaction), then `credits/roles/004_pm_credits_app.sql`, then
-   `npm run credits:migrate -- --check`. Expected: 0 different, and as many open notes as step 3 counted purchases with
-   `refund_credits > 0` plus purchases with `refund_outstanding > 0`.
+   `npm run credits:migrate -- --check`. Expected: 0 different, and as many open notes as the two counts of step 3
+   added up (`refund_credits > 0`, then `refund_outstanding > 0`, each counted on its own); by reason, the first count
+   is the `refund_before_004` notes and the second the `refund_waiting_at_004` ones.
    **Stop here** if the migration fails (one transaction: nothing changed), if `--check` reports a difference, or if
    the notes are not the ones expected. Credits stay off and nothing is deployed. Then either look into it on the
    database as it is, or go back: export and close the notes the migration wrote and run `--rollback 4` from the same
@@ -210,7 +242,7 @@ Keep it on its own branch until step 5, or turn auto-deploy off for the whole pr
 6. **Turn credits on again**: `CREDITS_ENABLED=true`. Check: no `[credits] not started` and no database error in the
    logs; `/v1/credits` without a session answers 401 (not 404 or 503); `/v1/app-store/notifications` refuses a
    payload Apple did not sign with 400 or 422 (not 404 or 503); `npm run credits:migrate -- --check` gives 0 different. Write down the time.
-   Then reconcile the window between the two times: ask the App Store Server API for its notification history
+   Then reconcile the window from the time written down in step 1 to this one: ask the App Store Server API for its notification history
    (production and sandbox) and post each signed notification found to `/v1/app-store/notifications`. Each is checked
    by its signature, and one already recorded changes nothing. That needs Apple's API key, which is not in this
    repository.

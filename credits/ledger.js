@@ -201,9 +201,11 @@ function createLedger(pool, { reservationMs, sessionMs, challengeMs, deletionGra
   async function endReservations(client, accountId, environment, which) {
     const { rows } = await client.query(
       `UPDATE operations SET state = 'released', expired = true, settled_at = $3
-       WHERE account_id = $1 AND environment = $2 AND state = 'reserved' ${which} RETURNING id, source, pack_transaction_id`,
+       WHERE account_id = $1 AND environment = $2 AND state = 'reserved' ${which} RETURNING id, source, pack_transaction_id, created_at`,
       [accountId, environment, at()]);
-    for (const row of rows) if (row.source === "credit") await giveBackReserved(client, accountId, environment, row);
+    // In a fixed order: a pack's counts end the same in any order, and so does which operation a refund's line names.
+    rows.sort((a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    for (const row of rows) if (row.source === "credit") await giveBackReserved(client, accountId, environment, row, true);
   }
 
   async function readBalance(client, accountId, environment) {
@@ -245,16 +247,51 @@ function createLedger(pool, { reservationMs, sessionMs, challengeMs, deletionGra
   // MARK: Packs
 
   // Every bought pack (a row of store_transactions) keeps its own credits (migration 4): `used` by saved songs, `held`
-  // by running generations, `refund_taken` by its refund, and the rest free. `refund_outstanding` of them are held
+  // by running generations, `refund_taken` by its refund, and the rest free. `refund_outstanding` of the held ones are
   // credits its refund takes if they come back. Credits from before migration 4, whose pack is not known, are the
   // account's pool (`credit_balances.pooled`, `pooled_held`); their packs are marked `pooled` and give no credit
   // themselves. A balance is always its pool plus the unused credits of its packs that are not pooled.
   const PACK_FREE = "credits - used - held - refund_taken";
 
+  /// The one place where the counts of a pack that is not pooled change. `change` moves its used and held credits, or
+  /// what its refund covers (a store event); then what the refund has taken and still waits for follow from the counts
+  /// after the change, whatever happened before and in whatever order:
+  ///   refund_taken       = min(refund_credits, credits - used - held)
+  ///   refund_outstanding = min(held, refund_credits - refund_taken)
+  /// So a refund has every credit it covers that no song used and no generation holds, from the moment one is so, and
+  /// waits for held ones only as far as it still covers more; with none held it waits for nothing. A used credit is
+  /// never taken. What the refund takes or gives back is one ledger line, under `key`; it never touches another pack.
+  /// `refund_late` counts what it took from reservations that ran out (`ranOut`), which a song confirmed late may still
+  /// claim back (`claimed`, see `useLate`). Returns how many credits the refund took (negative: gave back). Call with the
+  /// balance locked, which every change of the account's packs takes first.
+  async function settlePack(client, accountId, environment, transactionId, { used = 0, held = 0, refundCredits, ranOut = false, claimed = 0 }, key) {
+    const { rows: [pack] } = await client.query(
+      "SELECT * FROM store_transactions WHERE environment = $1 AND transaction_id = $2 FOR UPDATE", [environment, transactionId]);
+    if (pack.pooled) throw new Error("A pooled pack has no counts of its own.");
+    const covered = refundCredits ?? pack.refund_credits;
+    const nowUsed = pack.used + used, nowHeld = pack.held + held;
+    const taken = Math.min(covered, pack.credits - nowUsed - nowHeld);
+    const outstanding = Math.min(nowHeld, covered - taken);
+    const took = taken - pack.refund_taken;
+    const late = covered === 0 ? 0 : pack.refund_late + (ranOut ? Math.max(took, 0) : 0) - claimed;
+    // The database refuses a negative count, more than the pack has, or more claimable than taken (migration 4).
+    await client.query(
+      `UPDATE store_transactions SET used = $3, held = $4, refund_credits = $5, refund_taken = $6, refund_outstanding = $7, refund_late = $8
+       WHERE environment = $1 AND transaction_id = $2`, [environment, transactionId, nowUsed, nowHeld, covered, taken, outstanding, late]);
+    if (took) {
+      const kind = took > 0 ? "refund" : "refund_reversed";
+      if (!key || !key.startsWith(`${kind}:`)) throw new Error(`A refund changed by ${took} credits without its ledger line.`);
+      await addLine(client, accountId, environment, kind, -took, key);
+    }
+    return took;
+  }
+
   /// Sets aside the next credit of the account: from the pool first, then from the pack bought first that has a free one
-  /// (the same purchase time: the lower transaction id). Returns the pack's transaction id, `null` for the pool, or
-  /// undefined when no credit is free. Call with the balance locked. Only a reservation takes a credit from wherever it
-  /// is: once set aside, a credit stays with that pack or the pool (`useHeld`, `giveBackReserved`, `useLate`).
+  /// (the same purchase time: the lower transaction id). A pack whose refund holds credits that a late confirm may still
+  /// claim comes after the others, so that a new song does not take what that confirm would need. Returns the pack's
+  /// transaction id, `null` for the pool, or undefined when no credit is free. Call with the balance locked. Only a
+  /// reservation takes a credit from wherever it is: once set aside, a credit stays with that pack or the pool
+  /// (`useHeld`, `giveBackReserved`, `useLate`).
   async function setAsideCredit(client, accountId, environment) {
     const pooled = await client.query(
       `UPDATE credit_balances SET pooled_held = pooled_held + 1
@@ -263,10 +300,9 @@ function createLedger(pool, { reservationMs, sessionMs, challengeMs, deletionGra
     const { rows: [pack] } = await client.query(
       `SELECT transaction_id FROM store_transactions
        WHERE account_id = $1 AND environment = $2 AND NOT pooled AND ${PACK_FREE} >= 1
-       ORDER BY purchased_at, transaction_id LIMIT 1 FOR UPDATE`, [accountId, environment]);
+       ORDER BY refund_late > 0, purchased_at, transaction_id LIMIT 1 FOR UPDATE`, [accountId, environment]);
     if (!pack) return undefined;
-    await client.query("UPDATE store_transactions SET held = held + 1 WHERE environment = $1 AND transaction_id = $2",
-      [environment, pack.transaction_id]);
+    await settlePack(client, accountId, environment, pack.transaction_id, { held: 1 });
     return pack.transaction_id;
   }
 
@@ -277,30 +313,22 @@ function createLedger(pool, { reservationMs, sessionMs, challengeMs, deletionGra
       await client.query("UPDATE credit_balances SET pooled = pooled - 1, pooled_held = pooled_held - 1 WHERE account_id = $1 AND environment = $2",
         [accountId, environment]);
     } else {
-      await client.query(
-        `UPDATE store_transactions SET used = used + 1, held = held - 1, refund_outstanding = LEAST(refund_outstanding, held - 1)
-         WHERE environment = $1 AND transaction_id = $2`, [environment, row.pack_transaction_id]);
+      await settlePack(client, accountId, environment, row.pack_transaction_id, { used: 1, held: -1 });
     }
     await client.query("UPDATE credit_balances SET reserved = reserved - 1 WHERE account_id = $1 AND environment = $2", [accountId, environment]);
   }
 
-  /// A credit set aside for operation `row` comes back to its pack. If that pack's refund was waiting for it, the
-  /// refund takes it instead, once: it never becomes free again.
-  async function giveBackReserved(client, accountId, environment, row) {
+  /// A credit set aside for operation `row` comes back to its pack: given back by the phone, or `ranOut`. If that pack's
+  /// refund still covers more than it has, it takes the credit, once: it never becomes free again.
+  async function giveBackReserved(client, accountId, environment, row, ranOut) {
     if (row.pack_transaction_id === null) {
       await client.query("UPDATE credit_balances SET pooled_held = pooled_held - 1, reserved = reserved - 1 WHERE account_id = $1 AND environment = $2",
         [accountId, environment]);
       return;
     }
-    const { rows: [pack] } = await client.query(
-      "SELECT refund_outstanding FROM store_transactions WHERE environment = $1 AND transaction_id = $2 FOR UPDATE",
-      [environment, row.pack_transaction_id]);
-    const refunded = pack.refund_outstanding > 0 ? 1 : 0;
-    await client.query(
-      `UPDATE store_transactions SET held = held - 1, refund_taken = refund_taken + $3, refund_outstanding = refund_outstanding - $3
-       WHERE environment = $1 AND transaction_id = $2`, [environment, row.pack_transaction_id, refunded]);
+    // The reservation first: the balance never goes below what is reserved.
     await client.query("UPDATE credit_balances SET reserved = reserved - 1 WHERE account_id = $1 AND environment = $2", [accountId, environment]);
-    if (refunded) await addLine(client, accountId, environment, "refund", -1, lateRefundKey(environment, row.pack_transaction_id, row.id));
+    await settlePack(client, accountId, environment, row.pack_transaction_id, { held: -1, ranOut }, lateRefundKey(environment, row.pack_transaction_id, row.id));
   }
 
   /// The ledger line of a credit that a refund took when the reservation of operation `operationId` gave it back.
@@ -308,12 +336,15 @@ function createLedger(pool, { reservationMs, sessionMs, challengeMs, deletionGra
 
   /// A reservation that ran out (its phone was offline) is confirmed after all: its song was saved before. Its credit is
   /// used where it was set aside, and nowhere else: never another pack, and never the pool for a pack's operation.
-  /// 1. A free credit of that pack (or of the pool), as for a confirm in time.
-  /// 2. Else, if that pack's refund took this very credit when the reservation ran out (`lateRefundKey`) and still has
-  ///    it, the refund gives it up, as it would have for a confirm in time: the song had used it. One ledger line gives
-  ///    the credit back and the debit takes it, so the balance does not change, and a later REFUND_REVERSED gives back
-  ///    only what the refund still has.
-  /// 3. Else the song stays, nothing is owed, and a note is left for a person (`late_confirm_without_credit`).
+  /// 1. A free credit of that pack (or of the pool), as for a confirm in time: that refund already has all it covers.
+  /// 2. Else, if that pack's refund took credits from reservations of it that ran out (`refund_late`), one of them goes to
+  ///    this song, as it would have for a confirm in time: the song had used it. It need not be this operation's own: the
+  ///    credits of one pack are alike, so the end does not depend on which reservation ran out or was confirmed first.
+  ///    One ledger line gives it back and the debit takes it, so the balance does not change; the refund then waits
+  ///    again for held credits of the pack, as far as it covers more (`settlePack`).
+  /// 3. Else the song stays, nothing is owed, and a note naming the operation is left for a person
+  ///    (`late_confirm_without_credit`). So also when the refund came after the reservation ran out: what it took was
+  ///    free then, and whether this song's credit was among them is not known.
   /// Returns whether a credit was used. Call with the balance locked.
   async function useLate(client, accountId, environment, row) {
     const pack = row.pack_transaction_id;
@@ -323,28 +354,35 @@ function createLedger(pool, { reservationMs, sessionMs, challengeMs, deletionGra
         [accountId, environment]);
       if (pooled.rowCount === 1) return true;
     } else {
-      const free = await client.query(
-        `UPDATE store_transactions SET used = used + 1 WHERE environment = $1 AND transaction_id = $2 AND ${PACK_FREE} >= 1`,
+      const { rows: [counts] } = await client.query(
+        `SELECT ${PACK_FREE} AS free, refund_late FROM store_transactions WHERE environment = $1 AND transaction_id = $2 FOR UPDATE`,
         [environment, pack]);
-      if (free.rowCount === 1) return true;
-      const { rowCount: tookIt } = await client.query("SELECT 1 FROM ledger_entries WHERE entry_key = $1", [lateRefundKey(environment, pack, row.id)]);
-      const given = tookIt && await client.query(
-        "UPDATE store_transactions SET used = used + 1, refund_taken = refund_taken - 1 WHERE environment = $1 AND transaction_id = $2 AND refund_taken >= 1",
-        [environment, pack]);
-      if (given && given.rowCount === 1) {
-        await addLine(client, accountId, environment, "refund_reversed", 1, `refund_reversed:${environment}:${pack}:used:${row.id}`);
+      if (counts.free >= 1) {
+        await settlePack(client, accountId, environment, pack, { used: 1 });
+        return true;
+      }
+      if (counts.refund_late >= 1) {
+        await settlePack(client, accountId, environment, pack, { used: 1, claimed: 1 }, `refund_reversed:${environment}:${pack}:used:${row.id}`);
         return true;
       }
     }
-    await noteForReconciliation(client, accountId, environment, pack, "late_confirm_without_credit", 1);
+    await noteForReconciliation(client, accountId, environment, pack, "late_confirm_without_credit", 1, row.id);
     return false;
   }
 
+  /// What a refund took from reservations that ran out stays claimable only while one of them may still be confirmed:
+  /// never more than the pack's reservations that ran out and are not settled. Call after one of them is settled.
+  const keepLateClaims = (client, accountId, environment, transactionId) => client.query(
+    `UPDATE store_transactions t SET refund_late = LEAST(t.refund_late, (SELECT count(*)::int FROM operations o
+       WHERE o.account_id = $1 AND o.environment = t.environment AND o.pack_transaction_id = t.transaction_id
+         AND o.state = 'released' AND o.expired))
+     WHERE t.environment = $2 AND t.transaction_id = $3 AND t.refund_late > 0`, [accountId, environment, transactionId]);
+
   /// Notes for a person to look at: a refund of credits whose pack is not known is not applied by itself, and a song
-  /// confirmed late whose own pack has no credit left for it is not paid by another.
-  const noteForReconciliation = (client, accountId, environment, transactionId, reason, credits) => client.query(
-    `INSERT INTO credit_reconciliations (account_id, environment, transaction_id, reason, credits) VALUES ($1, $2, $3, $4, $5)`,
-    [accountId, environment, transactionId, reason, credits]);
+  /// confirmed late whose own pack has no credit left for it is not paid by another (with its operation).
+  const noteForReconciliation = (client, accountId, environment, transactionId, reason, credits, operationId = null) => client.query(
+    `INSERT INTO credit_reconciliations (account_id, environment, transaction_id, reason, credits, operation_id) VALUES ($1, $2, $3, $4, $5, $6)`,
+    [accountId, environment, transactionId, reason, credits, operationId]);
 
   const balance = (accountId, environment) => transaction(pool, async client => {
     await lockBalance(client, accountId, environment);
@@ -451,6 +489,7 @@ function createLedger(pool, { reservationMs, sessionMs, challengeMs, deletionGra
     if (debited) await addLine(client, accountId, environment, "debit", -1, `debit:${operationId}`);
     const { rows: [confirmed] } = await client.query(
       "UPDATE operations SET state = 'confirmed', debited = $2, settled_at = $3 WHERE id = $1 RETURNING *", [operationId, debited, at()]);
+    if (row.state === "released" && row.pack_transaction_id !== null) await keepLateClaims(client, accountId, environment, row.pack_transaction_id);
     return answer(client, confirmed);
   });
 
@@ -469,13 +508,22 @@ function createLedger(pool, { reservationMs, sessionMs, challengeMs, deletionGra
     if (row.state === "confirmed") throw new CreditsError(409, "already_confirmed", await answer(client, row));
     if (row.state === "released") {
       // It had run out; now the phone says that nothing came of it. That is final: a confirm afterwards uses nothing,
-      // and a free song gives its day back.
-      await client.query("UPDATE operations SET expired = false WHERE id = $1 AND expired", [operationId]);
+      // and a free song gives its day back. If its pack's refund took its credit when it ran out, that is final too: no
+      // song claims it back.
+      const { rowCount: final } = await client.query("UPDATE operations SET expired = false WHERE id = $1 AND expired", [operationId]);
+      const pack = row.pack_transaction_id;
+      if (final && pack !== null) {
+        const { rowCount: took } = await client.query("SELECT 1 FROM ledger_entries WHERE entry_key = $1", [lateRefundKey(row.environment, pack, row.id)]);
+        if (took) await client.query(
+          "UPDATE store_transactions SET refund_late = refund_late - 1 WHERE environment = $1 AND transaction_id = $2 AND refund_late >= 1",
+          [row.environment, pack]);
+        await keepLateClaims(client, accountId, row.environment, pack);
+      }
       return answer(client, row);
     }
     const { rows: [released] } = await client.query(
       "UPDATE operations SET state = 'released', settled_at = $2 WHERE id = $1 RETURNING *", [operationId, at()]);
-    if (row.source === "credit") await giveBackReserved(client, accountId, row.environment, row);
+    if (row.source === "credit") await giveBackReserved(client, accountId, row.environment, row, false);
     return answer(client, released);
   });
 
@@ -547,35 +595,36 @@ function createLedger(pool, { reservationMs, sessionMs, challengeMs, deletionGra
 
     let refunded = row.refund_credits;
     if (event !== "purchase" && (!row.refund_event_at || signedAt > row.refund_event_at)) {
-      let taken = row.refund_taken, waiting = row.refund_outstanding;
-      if (event === "refund") {
-        // Only this pack's own unused credits are taken: those free now, and those set aside for a running generation
-        // when it gives them back. A used one leaves no debt. Other packs, bought before or after, are never touched.
-        const wanted = Math.max(0, purchase.refundCredits - refunded);
-        refunded = Math.max(refunded, purchase.refundCredits);
-        if (wanted && row.pooled) {
-          // Bought before migration 4: which credits of the pool are this pack's is not known. Nothing is taken, and a
-          // person decides (credits/README.md, "Reconciliation").
-          await noteForReconciliation(client, account.id, environment, transactionId, "refund_of_pooled_pack", wanted);
-        } else if (wanted) {
-          const take = Math.min(wanted, row.credits - row.used - row.held - taken);
-          if (take) await addLine(client, account.id, environment, "refund", -take, `refund:${key}:${signedAt.getTime()}`);
-          taken += take;
-          waiting += Math.min(wanted - take, row.held - waiting);
-        }
-      } else {
-        // The refund is reversed: what it took comes back to this pack, once. Nothing it did not take is given.
-        if (taken) await addLine(client, account.id, environment, "refund_reversed", taken, `refund_reversed:${key}:${signedAt.getTime()}`);
-        if (row.pooled) {
-          if (taken) await client.query("UPDATE credit_balances SET pooled = pooled + $3 WHERE account_id = $1 AND environment = $2",
-            [account.id, environment, taken]);
+      if (row.pooled) {
+        // Bought before migration 4: which credits of the pool are this pack's is not known. A refund takes nothing, and
+        // a person decides (credits/README.md, "Reconciliation"); a reversal gives back what an old refund had taken.
+        let taken = row.refund_taken;
+        if (event === "refund") {
+          const wanted = Math.max(0, purchase.refundCredits - refunded);
+          refunded = Math.max(refunded, purchase.refundCredits);
+          if (wanted) await noteForReconciliation(client, account.id, environment, transactionId, "refund_of_pooled_pack", wanted);
+        } else {
+          if (taken) {
+            await addLine(client, account.id, environment, "refund_reversed", taken, `refund_reversed:${key}:${signedAt.getTime()}`);
+            await client.query("UPDATE credit_balances SET pooled = pooled + $3 WHERE account_id = $1 AND environment = $2",
+              [account.id, environment, taken]);
+          }
           if (refunded) await noteForReconciliation(client, account.id, environment, transactionId, "refund_reversed_of_pooled_pack", taken);
+          refunded = taken = 0;
         }
-        refunded = taken = waiting = 0;
+        await client.query(
+          "UPDATE store_transactions SET refund_credits = $3, refund_taken = $4 WHERE environment = $1 AND transaction_id = $2",
+          [environment, transactionId, refunded, taken]);
+      } else {
+        // Only this pack's own unused credits are taken: those free now, and those set aside for a running generation
+        // when they come back (`settlePack`). A used one leaves no debt. Other packs, bought before or after, are never
+        // touched. The reversal gives back what the refund has, once, and nothing it did not take.
+        refunded = event === "refund" ? Math.max(refunded, purchase.refundCredits) : 0;
+        await settlePack(client, account.id, environment, transactionId, { refundCredits: refunded },
+          `${event === "refund" ? "refund" : "refund_reversed"}:${key}:${signedAt.getTime()}`);
       }
-      await client.query(
-        `UPDATE store_transactions SET refund_event_at = $3, refund_credits = $4, refund_taken = $5, refund_outstanding = $6
-         WHERE environment = $1 AND transaction_id = $2`, [environment, transactionId, signedAt, refunded, taken, waiting]);
+      await client.query("UPDATE store_transactions SET refund_event_at = $3 WHERE environment = $1 AND transaction_id = $2",
+        [environment, transactionId, signedAt]);
     }
     return { accountId: account.id, deleted: account.deleted, outcome: refunded ? "refunded" : added.rowCount === 1 ? "credited" : "already_credited" };
   }
@@ -637,11 +686,20 @@ async function auditBalances(pool) {
                FROM operations WHERE state = 'reserved' AND source = 'credit' GROUP BY 1, 2) o USING (account_id, environment)
     LEFT JOIN (SELECT account_id, environment, sum(credits - used - refund_taken) AS unused, sum(held) AS held
                FROM store_transactions WHERE NOT pooled GROUP BY 1, 2) p USING (account_id, environment)`);
+  // Each pack: its held credits are its open reservations; a pooled one has no counts of its own; and, for the others,
+  // what the refund has taken and waits for is what the counts say (`settlePack`), and what a late confirm may claim
+  // back is no more than it took and than the reservations that ran out and are not settled. The balances above add up
+  // also when a refund took too little, so this is checked on its own.
   const { rows: [packs] } = await pool.query(`
     SELECT count(*)::int AS wrong FROM store_transactions t
-    LEFT JOIN (SELECT environment, pack_transaction_id AS transaction_id, count(*) AS open FROM operations
-               WHERE state = 'reserved' AND pack_transaction_id IS NOT NULL GROUP BY 1, 2) o USING (environment, transaction_id)
-    WHERE t.held <> COALESCE(o.open, 0) OR (t.pooled AND (t.used <> 0 OR t.held <> 0 OR t.refund_outstanding <> 0))`);
+    LEFT JOIN (SELECT environment, pack_transaction_id AS transaction_id, count(*) FILTER (WHERE state = 'reserved') AS open,
+                      count(*) FILTER (WHERE state = 'released' AND expired) AS ran_out
+               FROM operations WHERE pack_transaction_id IS NOT NULL GROUP BY 1, 2) o USING (environment, transaction_id)
+    WHERE t.held <> COALESCE(o.open, 0)
+       OR (t.pooled AND (t.used <> 0 OR t.held <> 0 OR t.refund_outstanding <> 0 OR t.refund_late <> 0))
+       OR (NOT t.pooled AND (t.refund_taken <> LEAST(t.refund_credits, t.credits - t.used - t.held)
+             OR t.refund_outstanding <> LEAST(t.held, GREATEST(0, t.refund_credits - t.refund_taken))
+             OR t.refund_late > LEAST(t.refund_taken, COALESCE(o.ran_out, 0))))`);
   const { rows: [notes] } = await pool.query("SELECT count(*)::int AS open FROM credit_reconciliations WHERE resolved_at IS NULL");
   return { checked: row.checked, wrong: row.wrong + packs.wrong, reconcile: notes.open };
 }
