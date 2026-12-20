@@ -799,6 +799,7 @@ describe("account credits", { skip: hasPostgres ? false : "PostgreSQL 17 is not 
       await migrate(pool);
       server = await startServer({ database: { connectionString: copy.url } });
       const me = await account(server, "before-004");
+      assert.equal(await rollback(pool, 5), "005_google_play.sql");
       await rollback(pool, 4);
       // As the version before left it: 5 bought, 1 used, nothing recorded about which pack the 1 came from.
       const old = simulation.purchase({ productId: FIVE, appAccountToken: me.appAccountToken, purchaseDate: now() - 86_400_000 });
@@ -808,7 +809,7 @@ describe("account credits", { skip: hasPostgres ? false : "PostgreSQL 17 is not 
       await pool.query(`INSERT INTO ledger_entries (account_id, environment, kind, credits, entry_key) VALUES
         ($1, 'simulation', 'purchase', 5, $2), ($1, 'simulation', 'debit', -1, $3)`,
         [me.accountId, `purchase:simulation:${old.transactionId}`, `debit:${randomUUID()}`]);
-      assert.deepEqual(await migrate(pool), ["004_credits_by_pack.sql"]);
+      assert.deepEqual(await migrate(pool), ["004_credits_by_pack.sql", "005_google_play.sql"]);
       const { rows: [kept] } = await pool.query("SELECT balance, pooled, pooled_held FROM credit_balances WHERE account_id = $1", [me.accountId]);
       assert.deepEqual(kept, { balance: 4, pooled: 4, pooled_held: 0 });
 
@@ -826,6 +827,7 @@ describe("account credits", { skip: hasPostgres ? false : "PostgreSQL 17 is not 
 
       // Undoing migration 4 waits until a person has closed the notes, then keeps every balance.
       await server.stop(); server = undefined;
+      assert.equal(await rollback(pool, 5), "005_google_play.sql");
       await assert.rejects(rollback(pool, 4), /open notes/);
       await pool.query("UPDATE credit_reconciliations SET resolved_at = now(), note = 'test'");
       assert.equal(await rollback(pool, 4), "004_credits_by_pack.sql");
@@ -896,17 +898,18 @@ describe("account credits", { skip: hasPostgres ? false : "PostgreSQL 17 is not 
     const pool = createPool({ connectionString: copy.url });
     try {
       const [a, b] = await Promise.all([migrate(pool), migrate(pool)]);
-      assert.deepEqual([...a, ...b], ["001_account_credits.sql", "002_deletion_free_songs_steps.sql", "003_unused_sessions.sql", "004_credits_by_pack.sql"]);
+      assert.deepEqual([...a, ...b], ["001_account_credits.sql", "002_deletion_free_songs_steps.sql", "003_unused_sessions.sql", "004_credits_by_pack.sql", "005_google_play.sql"]);
       assert.deepEqual(await migrate(pool), []);
       await pool.query("UPDATE schema_migrations SET checksum = 'other'");
       await assert.rejects(migrate(pool), /changed after it was applied/);
       await assert.rejects(rollback(pool, 1), /not the last one/);
+      assert.equal(await rollback(pool, 5), "005_google_play.sql");
       assert.equal(await rollback(pool, 4), "004_credits_by_pack.sql");
       assert.equal(await rollback(pool, 3), "003_unused_sessions.sql");
       assert.equal(await rollback(pool, 2), "002_deletion_free_songs_steps.sql");
       assert.equal(await rollback(pool, 1), "001_account_credits.sql");
       assert.equal((await pool.query("SELECT count(*)::int AS n FROM pg_tables WHERE schemaname = 'public'")).rows[0].n, 1);
-      assert.deepEqual(await migrate(pool), ["001_account_credits.sql", "002_deletion_free_songs_steps.sql", "003_unused_sessions.sql", "004_credits_by_pack.sql"]);
+      assert.deepEqual(await migrate(pool), ["001_account_credits.sql", "002_deletion_free_songs_steps.sql", "003_unused_sessions.sql", "004_credits_by_pack.sql", "005_google_play.sql"]);
     } finally {
       await pool.end();
       copy.stop();

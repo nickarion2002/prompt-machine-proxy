@@ -10,12 +10,20 @@ const { readConfig } = require("./config");
 function createCredits({ config, providers, appStore, revokeApple, isLyrics, clientIp, log, now }) {
   const pool = createPool(config.database);
   const ledger = createLedger(pool, { ...config, now });
-  const { router, generationGate } = createRouter({ ledger, appStore, revokeApple, isLyrics, clientIp, log, environments: config.environments,
+  let play;
+  let stopPlay;
+  if (config.play) {
+    const { createPlay } = require("./google-play");
+    const { playApi } = require("./play-api");
+    play = createPlay({ pool, ledger, api: playApi(config.play), config: config.play, environments: config.environments, log });
+    stopPlay = play.start();
+  }
+  const { router, generationGate } = createRouter({ ledger, play, appStore, revokeApple, isLyrics, clientIp, log, environments: config.environments,
     verifyIdentity: createIdentityVerifier(providers, { now }) });
   // Deletions that wait for their day, or were interrupted.
   const deletions = setInterval(() => ledger.finishDeletions().catch(() => {}), 60_000);
   deletions.unref();
-  return { router, generationGate, ledger, pool, close: () => { clearInterval(deletions); return pool.end(); } };
+  return { router, generationGate, ledger, pool, close: () => { clearInterval(deletions); stopPlay?.(); return pool.end(); } };
 }
 
 /// The account API with the real Apple and Google, or null when CREDITS_ENABLED is not "true". Nothing in the
@@ -23,6 +31,10 @@ function createCredits({ config, providers, appStore, revokeApple, isLyrics, cli
 function createCreditsFromEnvironment({ env = process.env, clientIp, isLyrics }) {
   const config = readConfig(env);
   if (!config) return null;
+  if (env.CREDITS_PLAY_ENABLED === "true") {
+    try { config.play = require("./play-api").playConfig(env); }
+    catch { console.error("[credits] Play configuration invalid, Android purchases disabled"); }
+  }
   const appStore = createAppStore({ ...config, verifySigned: createChainVerifier(appleRoot()) });
   const revokeApple = config.appleKey && createAppleAccess({ ...config.appleKey, bundleId: config.bundleId });
   return createCredits({ config, providers: realProviders(config), appStore, revokeApple, isLyrics, clientIp });

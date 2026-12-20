@@ -631,14 +631,15 @@ function createLedger(pool, { reservationMs, sessionMs, challengeMs, deletionGra
 
   /// A transaction sent by a signed-in phone. The credits go to the account named in the signed purchase, also when
   /// another account is signed in on that phone; that account learns only that the purchase is not its own.
-  const recordPurchase = (accountId, purchase) => transaction(pool, async client => {
+  const recordPurchase = (accountId, purchase) => transaction(pool, client => recordInTransaction(client, accountId, purchase));
+  async function recordInTransaction(client, accountId, purchase) {
     const event = purchase.refundCredits === undefined ? "purchase" : "refund";
     const result = await applyTransaction(client, purchase, event, purchase.signedAt);
     // Paid for an account deleted since: recorded with it, so Apple can refund it, and never given to another.
     if (result.deleted) return { status: "deleted_account" };
     if (result.accountId !== accountId) return { status: "other_account" };
     return { status: result.outcome, credits: await creditsView(client, accountId, purchase.environment) };
-  });
+  }
 
   /// An App Store Server Notification. A repeated one changes nothing. CONSUMPTION_REQUEST, REFUND_DECLINED and
   /// every other type are only noted: none of them is a refund.
@@ -667,7 +668,7 @@ function createLedger(pool, { reservationMs, sessionMs, challengeMs, deletionGra
 
   return { createChallenge, signIn, accountOfSession, sessionUsed, sessionState, signOut, deletionOfSession, isDeleted, requestDeletion,
     settleProviderAccess, finishDeletions,
-    balance, reserve, confirm, release, status, startRequest, returnDraft, recordPurchase, recordNotification };
+    balance, reserve, confirm, release, status, startRequest, returnDraft, recordPurchase, recordInTransaction, recordNotification };
 }
 
 /// Compares every balance with the sum of its ledger lines, every reserved count with its open operations, and both

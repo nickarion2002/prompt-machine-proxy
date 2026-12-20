@@ -21,7 +21,7 @@ function probe(env, path = "/v1/credits") {
       const at = "http://127.0.0.1:" + s.address().port;
       const a = await fetch(at + ${JSON.stringify(path)}), health = await fetch(at + "/");
       console.log(JSON.stringify({ status: a.status, body: (await a.text()).slice(0, 200), health: health.status,
-        files: Object.keys(require.cache).filter(f => !f.includes("node_modules")).map(f => f.slice(process.cwd().length + 1)),
+        files: Object.keys(require.cache).filter(f => !f.includes("node_modules")).map(f => f.slice(process.cwd().length + 1).split(require("node:path").sep).join("/")),
         pg: Object.keys(require.cache).some(f => f.includes("node_modules/pg/")) }));
       process.exit(0);
     });`;

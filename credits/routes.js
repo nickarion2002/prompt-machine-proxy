@@ -19,7 +19,7 @@ function limiter(max, windowMs, now = Date.now) {
 
 /// The account API. Nobody is recognised by an e-mail, a local id, "guest" or the app's shared key: only by one of our
 /// own sessions, given for a provider token verified here.
-function createRouter({ ledger, verifyIdentity, appStore, revokeApple, isLyrics = () => false, environments, clientIp, log = console.log }) {
+function createRouter({ ledger, verifyIdentity, appStore, play, revokeApple, isLyrics = () => false, environments, clientIp, log = console.log }) {
   const router = express.Router();
   const signInAllowed = limiter(30, 10 * 60_000);
   const requestAllowed = limiter(600, 60 * 60_000);
@@ -129,7 +129,16 @@ function createRouter({ ledger, verifyIdentity, appStore, revokeApple, isLyrics 
 
   router.get("/credits", signedIn((account, req) => ledger.balance(account.id, environmentIn(req.query.environment))));
 
-  router.post("/purchases", signedIn((account, req) => ledger.recordPurchase(account.id, appStore.readTransaction(req.body?.signedTransaction))));
+  router.post("/purchases", signedIn((account, req) => {
+    if (Object.hasOwn(req.body || {}, "googlePlay")) {
+      if (Object.hasOwn(req.body, "signedTransaction")) throw new CreditsError(400, "ambiguous_purchase");
+      if (!play) throw new CreditsError(503, "play_unavailable");
+      return play.purchase(account.id, req.body.googlePlay);
+    }
+    return ledger.recordPurchase(account.id, appStore.readTransaction(req.body?.signedTransaction));
+  }));
+
+  if (play) router.post("/google-play/notifications", route(req => play.notification(req.get("Authorization"), req.body)));
 
   router.post("/operations", signedIn((account, req) => {
     const { operationId, projectId, environment, regeneration, source } = req.body || {};
